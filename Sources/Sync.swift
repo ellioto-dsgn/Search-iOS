@@ -124,6 +124,7 @@ final class Sync: NSObject, ObservableObject {
     // MARK: on and off
 
     func start() {
+        return // Local Personal Team test only: skip CloudKit without paid entitlements.
         guard engine == nil else { return }
         let database = CKContainer(identifier: Sync.containerID).privateCloudDatabase
         var config = CKSyncEngine.Configuration(database: database, stateSerialization: meta.state, delegate: self)
