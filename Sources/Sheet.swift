@@ -41,6 +41,8 @@ struct Sheet: View {
     var screen: CGSize = .zero
     /// Where the page starts across (past a rail on the left).
     var pageX: CGFloat = 0
+    /// True when `SafariStage` renders the Large Cards deck directly.
+    var hideCards = false
 
     enum Layer { case tabs, chrome }
 
@@ -106,7 +108,7 @@ struct Sheet: View {
         let out = 1 - shown
         return ZStack(alignment: .bottom) {
             Group {
-                if !prefs.tabCards { list } else if prefs.tabDeck { deck } else { cards }
+                if hideCards { Color.clear } else if !prefs.tabCards { list } else if prefs.tabDeck { deck } else { cards }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {

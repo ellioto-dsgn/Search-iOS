@@ -103,6 +103,10 @@ struct ContentView: View {
     @State private var cardFrames = Frames()
     /// Which tab the frozen picture is of.
     @State private var frozenID: Tab.ID?
+    /// UIKit-backed Safari stage for Large Cards.
+    @State private var stageController = SafariStageController()
+    @State private var stageActive = false
+    @State private var stageHeading: String?
     /// The first launch's three screens.
     @State private var welcoming = !Prefs.shared.welcomed
     /// For testers, once the App Store has Search: the official one is out.
@@ -138,6 +142,50 @@ struct ContentView: View {
 
                 // The cards and the pins, under the page as it shrinks.
                 sheet(.tabs, size: CGSize(width: width, height: geo.size.height), screen: page, pageX: pageX)
+                    .animation(useSafariStage ? (still ? Motion.quick : Motion.settle) : nil, value: browser.showingTabs)
+
+                if useSafariStage {
+                    let rise: CGFloat = !rail.on && browser.safe.top > 70 ? browser.safe.top - 26 : 0
+                    let topRoom: CGFloat = rail.on ? 12 : 56 - rise
+                    let pinRows = CGFloat(Sheet.rows(of: browser.tabs.filter { $0.pin != nil }).count)
+                    let pinsTall: CGFloat = pinRows == 0 ? 0 : 10 + min(pinRows * 50 + (pinRows - 1) * 6, Sheet.pinsMost)
+                    let footRoom: CGFloat = pinsTall + 10 + Metrics.pill + 8
+                    let padL: CGFloat = rail.on && rail.leading ? rail.width + 6 : 14
+                    let padR: CGFloat = rail.on && !rail.leading ? rail.width + 6 : 14
+                    Color.clear
+                        .overlay {
+                            SafariStage(
+                                tabs: browser.tabs.filter { $0.pin == nil && $0.isPrivate == browser.privateView },
+                                activeID: browser.activeID,
+                                showingTabs: browser.showingTabs,
+                                locked: browser.locked,
+                                topInset: geo.safeAreaInsets.top,
+                                bottomInset: geo.safeAreaInsets.bottom,
+                                topRoom: topRoom,
+                                footRoom: footRoom,
+                                padL: padL,
+                                padR: padR,
+                                controller: stageController,
+                                onActiveChange: { active in stageActive = active },
+                                onHeadingChange: { next in stageHeading = next },
+                                onShowingTabsChange: { open in
+                                    if browser.showingTabs != open {
+                                        withAnimation(still ? Motion.quick : Motion.settle) {
+                                            browser.showingTabs = open
+                                        }
+                                    }
+                                },
+                                onSelectTab: { tab in browser.select(tab) },
+                                onNewTab: { browser.newTab(private: browser.privateView) },
+                                onCloseTab: { tab in browser.close(tab) }
+                            )
+                            .frame(width: page.width, height: page.height)
+                            .ignoresSafeArea()
+                        }
+                        .allowsHitTesting(browser.showingTabs)
+                        .opacity(browser.editing ? 0 : 1)
+                        .zIndex(2)
+                }
 
                 // The page on its way into its card, or out of it: over the
                 // cards, so it lands on one rather than behind it. Laid over
@@ -188,6 +236,7 @@ struct ContentView: View {
 
                 // The buttons along the top, coming down over the page.
                 sheet(.chrome, size: CGSize(width: width, height: geo.size.height), screen: page, pageX: pageX)
+                    .animation(useSafariStage ? (still ? Motion.quick : Motion.settle) : nil, value: browser.showingTabs)
                     .zIndex(3)
 
                 // Over everything, and the same thing on a page and over the
@@ -199,16 +248,20 @@ struct ContentView: View {
                         tab: tab,
                         chrome: browser.chrome,
                         count: browser.tabs.count,
-                        heading: heading(width: width),
+                        heading: useSafariStage ? stageHeading : heading(width: width),
                         space: space,
                         type: { withAnimation(still ? Motion.quick : keyboard.curve) { browser.edit() } },
                         tabs: { Feel.tick(); browser.showingTabs = true },
                         hold: { withAnimation(Motion.settle) { browser.holding = true } },
                         closeAll: { browser.askingCloseAll = true },
-                        grab: { grabbing($0, width: width) },
-                        grabbed: { grabbed($0, speed: $1, width: width) },
+                        grab: { moved in
+                            if useSafariStage { stageController.grab(moved, width: width) } else { grabbing(moved, width: width) }
+                        },
+                        grabbed: { moved, speed in
+                            if useSafariStage { stageController.grabbed(moved, speed: speed, width: width) } else { grabbed(moved, speed: speed, width: width) }
+                        },
                         source: !browser.editing,
-                        morph: max(0, min(1, lift)),
+                        morph: useSafariStage ? (browser.showingTabs ? 1 : 0) : max(0, min(1, lift)),
                         over: browser.showingTabs,
                         newTab: { Feel.tick(); browser.newTab(private: browser.privateView) },
                         newPrivate: browser.privateView,
@@ -345,6 +398,7 @@ struct ContentView: View {
         // when a page's own form raises it.
         .ignoresSafeArea(.keyboard)
         .onChange(of: browser.showingTabs) { _, open in
+            if useSafariStage { return }
             let target: CGFloat = open ? 1 : 0
             // The last tab closed: the fresh one grows from where its card was.
             if !open, let took = browser.tookPlace {
@@ -541,8 +595,8 @@ struct ContentView: View {
                 frozen = tab.isBlank ? UIImage() : (tab.snapshot ?? UIImage())
                 frozenID = tab.id
             },
-            lift: lift,
-            away: (lift == 0 && !moving && !dragging) || (dragging && !browser.showingTabs),
+            lift: useSafariStage ? (browser.showingTabs ? 1 : 0) : lift,
+            away: useSafariStage ? !browser.showingTabs : ((lift == 0 && !moving && !dragging) || (dragging && !browser.showingTabs)),
             frames: { id, rect in
                 cardFrames.rects[id] = rect
             },
@@ -550,16 +604,21 @@ struct ContentView: View {
             layer: layer,
             anchor: zoomTarget,
             screen: screen,
-            pageX: pageX
+            pageX: pageX,
+            hideCards: useSafariStage
         )
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(browser.showingTabs)
         .accessibilityHidden(!browser.showingTabs)
     }
 
+    private var useSafariStage: Bool {
+        prefs.tabCards && prefs.tabDeck && browser.active?.pin == nil
+    }
+
     /// The page is in the air, between the screen and its card (only once released or over the sheet).
     private var zoomShown: Bool {
-        zoomTarget != nil && frozen != nil && (!dragging || browser.showingTabs) && (moving || (lift > 0.001 && lift < 0.999))
+        !useSafariStage && zoomTarget != nil && frozen != nil && (!dragging || browser.showingTabs) && (moving || (lift > 0.001 && lift < 0.999))
     }
 
     /// How the tabs land: no bounce, so the page settles on its card
@@ -567,7 +626,7 @@ struct ContentView: View {
     static let landing = Animation.spring(response: 0.38, dampingFraction: 1)
 
     private var zoomTarget: CGRect? {
-        guard Prefs.shared.tabCards, let tab = browser.active, tab.pin == nil,
+        guard !useSafariStage, Prefs.shared.tabCards, let tab = browser.active, tab.pin == nil,
               tab.isPrivate == browser.privateView,
               let rect = cardFrames.rects[tab.id], rect.width > 10 else { return nil }
         return rect
@@ -605,14 +664,15 @@ struct ContentView: View {
             // The live page, always at its full size. Hidden, not moved,
             // while its picture stands in for it.
             if let tab = browser.active {
-                Page(tab: tab, top: top, covered: lift > 0.02 || browser.editing || frozen != nil, edges: edges, foot: Self.pageFoot(browser.safe.bottom))
-                    .opacity(frozen == nil ? 1 : 0)
+                let stageHidesPage = useSafariStage && stageActive
+                Page(tab: tab, top: top, covered: stageHidesPage || lift > 0.02 || browser.editing || frozen != nil, edges: edges, foot: Self.pageFoot(browser.safe.bottom))
+                    .opacity(stageHidesPage || frozen != nil ? 0 : 1)
                     .overlay {
                         if browser.locked, tab.isPrivate { Locked(browser: browser) }
                     }
             }
 
-            if frozen != nil {
+            if frozen != nil, !useSafariStage {
                 ZStack {
                     if walk < 0 {
                         Card(tab: browser.neighbour(1), top: top, edges: edges)

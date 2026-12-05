@@ -465,3 +465,1439 @@ struct Zoom: View, Animatable {
         .transaction { $0.animation = nil }
     }
 }
+
+// MARK: - UIKit Safari Stage
+
+@MainActor
+final class SafariStageController {
+    weak var view: SafariStageView?
+
+    func grab(_ moved: CGSize, width: CGFloat) {
+        view?.grab(moved, width: width)
+    }
+
+    func grabbed(_ moved: CGSize, speed: CGSize, width: CGFloat) {
+        view?.grabbed(moved, speed: speed, width: width)
+    }
+
+    func setShowingTabs(_ open: Bool) {
+        view?.setShowingTabs(open)
+    }
+}
+
+struct SafariStage: UIViewRepresentable {
+    let tabs: [Tab]
+    let activeID: Tab.ID?
+    let showingTabs: Bool
+    let locked: Bool
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let topRoom: CGFloat
+    let footRoom: CGFloat
+    let padL: CGFloat
+    let padR: CGFloat
+    let controller: SafariStageController
+
+    var onActiveChange: (Bool) -> Void
+    var onHeadingChange: (String?) -> Void
+    var onShowingTabsChange: (Bool) -> Void
+    var onSelectTab: (Tab) -> Void
+    var onNewTab: () -> Void
+    var onCloseTab: (Tab) -> Void
+
+    func makeUIView(context: Context) -> SafariStageView {
+        let view = SafariStageView()
+        controller.view = view
+        return view
+    }
+
+    func updateUIView(_ view: SafariStageView, context: Context) {
+        controller.view = view
+        view.onActiveChange = onActiveChange
+        view.onHeadingChange = onHeadingChange
+        view.onShowingTabsChange = onShowingTabsChange
+        view.onSelectTab = onSelectTab
+        view.onNewTab = onNewTab
+        view.onCloseTab = onCloseTab
+        view.sync(
+            tabs: tabs,
+            activeID: activeID,
+            showingTabs: showingTabs,
+            locked: locked,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            topRoom: topRoom,
+            footRoom: footRoom,
+            padL: padL,
+            padR: padR
+        )
+    }
+}
+
+@MainActor
+final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    private enum Mode { case idle, dragging, switcher, animating }
+
+    var onActiveChange: ((Bool) -> Void)?
+    var onHeadingChange: ((String?) -> Void)?
+    var onShowingTabsChange: ((Bool) -> Void)?
+    var onSelectTab: ((Tab) -> Void)?
+    var onNewTab: (() -> Void)?
+    var onCloseTab: ((Tab) -> Void)?
+
+    private var tabs: [Tab] = []
+    private var activeID: Tab.ID?
+    private var showingTabs = false
+    private var locked = false
+    private var topInset: CGFloat = 0
+    private var bottomInset: CGFloat = 0
+    private var topRoom: CGFloat = 56
+    private var footRoom: CGFloat = 66
+    private var padL: CGFloat = 14
+    private var padR: CGFloat = 14
+
+    private var mode: Mode = .idle
+    private var lastPeekedSide: Int = 0
+    private var visiblyPeekingSide: Int = 0
+    private var currentHeading: String?
+
+    private let scrollView = UIScrollView()
+    private var cardViews: [Tab.ID: SafariCardView] = [:]
+    private let ghostNewTabCard = SafariCardView()
+
+    private var activeAnimator: UIViewPropertyAnimator?
+    private var transitionToken: Int = 0
+    private var neighborLink: CADisplayLink?
+    private var settleLink: CADisplayLink?
+    private var switcherSettleStart: CFTimeInterval = 0
+    private var switcherSettleStartOffset: CGFloat = 0
+    private var switcherSettleFrom: [Tab.ID: (rect: CGRect, alpha: CGFloat)] = [:]
+    private var neighborSlideOffset: CGFloat = 0
+    private var neighborSlideAlpha: CGFloat = 0
+    private var lastNeighborCardRect: CGRect = .zero
+    private var lastNeighborCorner: CGFloat = 40
+    private var pullDownPan: UIPanGestureRecognizer!
+    private var pullStartIndex: Int = 0
+    private var pullStartRect: CGRect = .zero
+    private var dragBias: CGSize = .zero
+    private var lastScrollTickIndex: Int?
+    private var scrollDragStartIndex: Int = 0
+
+    private let cardGap: CGFloat = 16
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isHidden = true
+
+        scrollView.clipsToBounds = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.decelerationRate = .fast
+        scrollView.delegate = self
+        scrollView.isScrollEnabled = false
+        addSubview(scrollView)
+
+        ghostNewTabCard.isHidden = true
+        addSubview(ghostNewTabCard)
+
+        pullDownPan = UIPanGestureRecognizer(target: self, action: #selector(handlePullDown(_:)))
+        pullDownPan.delegate = self
+        addGestureRecognizer(pullDownPan)
+        scrollView.panGestureRecognizer.require(toFail: pullDownPan)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scrollView.frame = bounds
+        if mode == .switcher && pullStartRect == .zero {
+            layoutSwitcher(animated: false)
+        }
+    }
+
+    // MARK: - Metrics
+
+    private var screenW: CGFloat { max(1, bounds.width) }
+    private var screenH: CGFloat { max(1, bounds.height) }
+
+    private var cardShape: CGFloat {
+        screenW > 1 ? max(0.5, min(2.4, screenH / screenW)) : 2.1
+    }
+
+    private var switcherCardW: CGFloat {
+        let across = (screenW - padL - padR) * 0.62
+        let tall = screenH - topRoom - footRoom - 30 - 48
+        return max(80, min(across, tall / cardShape)).rounded()
+    }
+
+    private var switcherCardH: CGFloat {
+        (switcherCardW * cardShape).rounded()
+    }
+
+    private var switcherRestTop: CGFloat {
+        let free = screenH - topRoom - footRoom - 30 - switcherCardH
+        return topRoom + 30 + max(0, free / 2)
+    }
+
+    private var switcherLeftMargin: CGFloat {
+        padL + (screenW - padL - padR - switcherCardW) / 2
+    }
+
+    private var switcherStep: CGFloat {
+        switcherCardW + cardGap
+    }
+
+    private var activeIndex: Int {
+        tabs.firstIndex { $0.id == activeID } ?? max(0, tabs.count - 1)
+    }
+
+    // MARK: - Sync from SwiftUI
+
+    func sync(
+        tabs: [Tab],
+        activeID: Tab.ID?,
+        showingTabs: Bool,
+        locked: Bool,
+        topInset: CGFloat,
+        bottomInset: CGFloat,
+        topRoom: CGFloat,
+        footRoom: CGFloat,
+        padL: CGFloat,
+        padR: CGFloat
+    ) {
+        let orderChanged = self.tabs.map(\.id) != tabs.map(\.id)
+        let activeChanged = self.activeID != activeID
+        let tabsStateChanged = self.showingTabs != showingTabs
+
+        self.tabs = tabs
+        self.activeID = activeID
+        self.showingTabs = showingTabs
+        self.locked = locked
+        self.topInset = topInset
+        self.bottomInset = bottomInset
+        self.topRoom = topRoom
+        self.footRoom = footRoom
+        self.padL = padL
+        self.padR = padR
+
+        let validIDs = Set(tabs.map(\.id))
+        for (id, card) in cardViews where !validIDs.contains(id) {
+            card.removeFromSuperview()
+            cardViews.removeValue(forKey: id)
+        }
+        for tab in tabs {
+            let card: SafariCardView
+            if let existing = cardViews[tab.id] {
+                card = existing
+            } else {
+                card = SafariCardView()
+                card.onTap = { [weak self] in self?.pickCard(tab) }
+                card.onClose = { [weak self] in self?.closeCard(tab) }
+                cardViews[tab.id] = card
+            }
+            card.configure(
+                tab: tab,
+                live: tab.id == activeID,
+                hidden: locked && tab.isPrivate
+            )
+        }
+
+        if mode == .switcher && showingTabs {
+            if orderChanged {
+                layoutSwitcher(animated: true)
+            } else if activeChanged {
+                for tab in tabs {
+                    cardViews[tab.id]?.updateLive(tab.id == activeID)
+                }
+            }
+        }
+
+        if tabsStateChanged {
+            if !showingTabs {
+                setShowingTabs(false)
+            } else if mode != .dragging {
+                setShowingTabs(true)
+            }
+        }
+    }
+
+    // MARK: - External showingTabs toggle
+
+    func setShowingTabs(_ open: Bool) {
+        if open {
+            guard mode != .dragging else { return }
+            let wasAnimating = (mode == .animating)
+            transitionToken += 1
+            settleLink?.invalidate()
+            settleLink = nil
+            switcherSettleStart = 0
+            switcherSettleFrom.removeAll()
+            if wasAnimating {
+                for tab in tabs {
+                    guard let card = cardViews[tab.id] else { continue }
+                    let rawFrame = card.layer.presentation()?.frame ?? card.frame
+                    let inSelf = card.superview === scrollView ? convert(rawFrame, from: scrollView) : rawFrame
+                    if card.superview !== self { addSubview(card) }
+                    card.frame = inSelf
+                }
+                activeAnimator?.stopAnimation(true)
+                activeAnimator = nil
+            }
+            prepareCardsForTransition()
+            isHidden = false
+            alpha = 1
+            layer.removeAllAnimations()
+            onActiveChange?(true)
+            if !wasAnimating {
+                placeAllCardsAtFullScreenStart(centerIndex: activeIndex)
+            }
+            animateToSwitcher(initialVelocity: .zero, notifySwiftUI: false)
+        } else if mode != .idle {
+            animateToFullScreen(targetIndex: activeIndex, isNewTab: false, initialVelocity: .zero, notifySwiftUI: false)
+        }
+    }
+
+    // MARK: - Pill 2D Freeform Drag
+
+    func grab(_ moved: CGSize, width: CGFloat) {
+        if mode == .switcher || (mode == .animating && showingTabs) {
+            // Dragging down on the pill while the switcher is open or opening pulls it straight back down.
+            if moved.height > 0 || pullStartRect != .zero {
+                if mode == .animating {
+                    freezePresentationFrames()
+                    activeAnimator?.stopAnimation(true)
+                    activeAnimator = nil
+                    mode = .switcher
+                }
+                if pullStartRect == .zero {
+                    beginPullDown(fromPill: true)
+                }
+                updatePullDown(dy: max(0, moved.height))
+            }
+            return
+        }
+        let grabAnchorY = max(100, screenH - bottomInset - 32)
+        if mode == .animating {
+            transitionToken += 1
+            freezePresentationFrames()
+            activeAnimator?.stopAnimation(true)
+            activeAnimator = nil
+            if tabs.indices.contains(activeIndex), let card = cardViews[tabs[activeIndex].id] {
+                let currentScale = max(0.44, min(1.0, card.frame.width / max(1, screenW)))
+                let currentUp = (1.0 - currentScale) * grabAnchorY
+                dragBias = CGSize(width: card.frame.midX - screenW * 0.5, height: -currentUp)
+            } else {
+                dragBias = .zero
+            }
+            mode = .dragging
+            isHidden = false
+            alpha = 1
+            layer.removeAllAnimations()
+            onActiveChange?(true)
+        }
+        if mode == .idle {
+            transitionToken += 1
+            mode = .dragging
+            lastPeekedSide = 0
+            visiblyPeekingSide = 0
+            neighborSlideOffset = 0
+            neighborSlideAlpha = 0
+            dragBias = .zero
+            prepareCardsForTransition()
+            isHidden = false
+            alpha = 1
+            layer.removeAllAnimations()
+            onActiveChange?(true)
+        }
+        guard mode == .dragging, !tabs.isEmpty else { return }
+
+        let dx = moved.width + dragBias.width
+        let rawDy = moved.height + dragBias.height
+        let dy = rawDy <= 0 ? rawDy : rawDy * 0.22
+        let up = max(0, -dy)
+        let anchorRatio = grabAnchorY / max(1, screenH)
+        let thumbY = grabAnchorY + dy
+        let topLimit = min(topInset + 24, up * 0.45)
+
+        let rawScale = min(1.0, (thumbY - topLimit) / grabAnchorY)
+        let knee: CGFloat = 0.56
+        let minScale: CGFloat = 0.44
+        let verticalScale: CGFloat
+        if rawScale >= knee {
+            verticalScale = rawScale
+        } else {
+            let over = knee - rawScale
+            let maxDrop = knee - minScale
+            verticalScale = knee - maxDrop * (1 - exp(-over / maxDrop))
+        }
+        let sideScale = 1.0 - 0.05 * min(1, abs(dx) / max(1, screenW * 0.45))
+        let scale = min(verticalScale, sideScale)
+
+        let cardW = screenW * scale
+        let cardH = screenH * scale
+        let liftProgress = min(1, up / 80)
+        let corner: CGFloat = 40 + (22 - 40) * liftProgress
+
+        let cardTop: CGFloat
+        if up > 0 {
+            let rawTop = thumbY - anchorRatio * cardH
+            cardTop = rawTop >= topLimit ? rawTop : topLimit - 6 * (1 - exp(-(topLimit - rawTop) / 40))
+        } else {
+            cardTop = (screenH - cardH) * 0.5 + dy * 0.35
+        }
+
+        let activeIdx = activeIndex
+        let activeTab = tabs[activeIdx]
+        let hasPrev = activeIdx > 0
+        let hasNext = activeIdx + 1 < tabs.count
+        let effectiveDx: CGFloat = (dx > 0 && !hasPrev) ? dx * 0.25 : dx
+        let activeX = (screenW - cardW) * 0.5 + effectiveDx
+
+        let nameOpacity = max(0, min(1, (up - 16) / 48))
+        let shadowStrength = 0.10 + 0.08 * liftProgress
+
+        let peekThreshold = 4 + (screenW * 0.14 - 4) * min(1, up / 40)
+        let sidewaysDominant = up < 16 || abs(effectiveDx) > up * 0.55
+        let peekSide: Int
+        if sidewaysDominant && effectiveDx > peekThreshold && hasPrev {
+            peekSide = -1
+        } else if sidewaysDominant && effectiveDx < -peekThreshold {
+            peekSide = 1
+        } else {
+            peekSide = 0
+        }
+
+        if peekSide != lastPeekedSide {
+            if peekSide != 0 {
+                Feel.cross()
+                if visiblyPeekingSide != peekSide {
+                    neighborSlideAlpha = 0
+                    neighborSlideOffset = CGFloat(peekSide) * 56
+                }
+                visiblyPeekingSide = peekSide
+                animateNeighbor(toAlpha: 1, toOffset: 0, side: peekSide)
+            } else if visiblyPeekingSide != 0 {
+                animateNeighbor(toAlpha: 0, toOffset: CGFloat(visiblyPeekingSide) * 56, side: visiblyPeekingSide)
+            }
+            lastPeekedSide = peekSide
+        }
+
+        let nextHeading: String?
+        if up < 24 && abs(effectiveDx) > screenW * 0.33 {
+            if effectiveDx > 0, hasPrev {
+                nextHeading = tabs[activeIdx - 1].short
+            } else if effectiveDx < 0 {
+                nextHeading = hasNext ? tabs[activeIdx + 1].short : String(localized: "New tab")
+            } else {
+                nextHeading = nil
+            }
+        } else {
+            nextHeading = nil
+        }
+        if nextHeading != currentHeading {
+            currentHeading = nextHeading
+            onHeadingChange?(nextHeading)
+        }
+
+        if let activeCard = cardViews[activeTab.id] {
+            if activeCard.superview !== self { addSubview(activeCard) }
+            activeCard.isHidden = false
+            activeCard.alpha = 1
+            activeCard.applyFrame(
+                CGRect(x: activeX, y: cardTop, width: cardW, height: cardH),
+                cornerRadius: corner,
+                nameAlpha: nameOpacity,
+                shadowAlpha: shadowStrength
+            )
+            bringSubviewToFront(activeCard)
+        }
+
+        let drawSide = peekSide != 0 ? peekSide : visiblyPeekingSide
+        let nOffset = neighborSlideOffset
+        let nAlpha = neighborSlideAlpha
+        if drawSide == -1 {
+            lastNeighborCardRect = CGRect(x: activeX - cardW - cardGap, y: cardTop, width: cardW, height: cardH)
+        } else if drawSide == 1 {
+            lastNeighborCardRect = CGRect(x: activeX + cardW + cardGap, y: cardTop, width: cardW, height: cardH)
+        }
+        lastNeighborCorner = corner
+
+        for (idx, tab) in tabs.enumerated() where idx != activeIdx {
+            guard let card = cardViews[tab.id] else { continue }
+            if drawSide == -1 && idx == activeIdx - 1 {
+                if card.superview !== self { addSubview(card) }
+                card.isHidden = false
+                card.alpha = nAlpha
+                card.applyFrame(
+                    lastNeighborCardRect.offsetBy(dx: nOffset, dy: 0),
+                    cornerRadius: corner,
+                    nameAlpha: nameOpacity * nAlpha,
+                    shadowAlpha: shadowStrength
+                )
+            } else if drawSide == 1 && idx == activeIdx + 1 {
+                if card.superview !== self { addSubview(card) }
+                card.isHidden = false
+                card.alpha = nAlpha
+                card.applyFrame(
+                    lastNeighborCardRect.offsetBy(dx: nOffset, dy: 0),
+                    cornerRadius: corner,
+                    nameAlpha: nameOpacity * nAlpha,
+                    shadowAlpha: shadowStrength
+                )
+            } else {
+                card.isHidden = true
+            }
+        }
+
+        if drawSide == 1 && !hasNext {
+            ghostNewTabCard.isHidden = false
+            ghostNewTabCard.alpha = nAlpha
+            ghostNewTabCard.configureNewTabGhost()
+            ghostNewTabCard.applyFrame(
+                lastNeighborCardRect.offsetBy(dx: nOffset, dy: 0),
+                cornerRadius: corner,
+                nameAlpha: nameOpacity * nAlpha,
+                shadowAlpha: shadowStrength
+            )
+        } else {
+            ghostNewTabCard.isHidden = true
+        }
+    }
+
+    func grabbed(_ moved: CGSize, speed: CGSize, width: CGFloat) {
+        if mode == .switcher && pullStartRect != .zero {
+            endPullDown(dy: max(0, moved.height), vy: speed.height)
+            return
+        }
+        guard mode == .dragging else { return }
+        neighborLink?.invalidate()
+        neighborLink = nil
+        neighborSlideOffset = 0
+        neighborSlideAlpha = 0
+        if currentHeading != nil {
+            currentHeading = nil
+            onHeadingChange?(nil)
+        }
+
+        let dx = moved.width + dragBias.width
+        let rawDy = moved.height + dragBias.height
+        let dy = rawDy <= 0 ? rawDy : rawDy * 0.22
+        let up = max(0, -dy)
+        dragBias = .zero
+        let vx = speed.width
+        let vy = speed.height
+
+        let activeIdx = activeIndex
+        let hasPrev = activeIdx > 0
+        let hasNext = activeIdx + 1 < tabs.count
+
+        let projectedDx = dx + Self.projectFast(vx)
+        let projectedUp = up + Self.projectFast(-vy)
+        let swappedSideways = (abs(projectedDx) > screenW * 0.14 || abs(dx) > screenW * 0.12) && abs(projectedDx) >= projectedUp * 0.85
+
+        let releaseVelocity = CGPoint(x: vx, y: vy)
+
+        if swappedSideways {
+            if dx > 0 && hasPrev {
+                animateToFullScreen(targetIndex: activeIdx - 1, isNewTab: false, initialVelocity: releaseVelocity, notifySwiftUI: false)
+                return
+            } else if dx < 0 {
+                animateToFullScreen(targetIndex: hasNext ? activeIdx + 1 : activeIdx, isNewTab: !hasNext, initialVelocity: releaseVelocity, notifySwiftUI: false)
+                return
+            }
+        }
+
+        if projectedUp > 52 {
+            animateToSwitcher(initialVelocity: releaseVelocity, notifySwiftUI: true)
+            return
+        }
+
+        animateToFullScreen(targetIndex: activeIdx, isNewTab: false, initialVelocity: releaseVelocity, notifySwiftUI: false)
+    }
+
+    /// Apple WWDC 2018 Designing Fluid Interfaces fast projection (rate = 0.99).
+    private static func projectFast(_ velocity: CGFloat) -> CGFloat {
+        let rate: CGFloat = 0.99
+        return (velocity / 1000) * rate / (1 - rate)
+    }
+
+    /// Normalizes screen-space velocity into UIKit UISpringTimingParameters units (fraction of remaining distance per second),
+    /// capping opposing velocity so fast overshoots round off smoothly instead of snapping back.
+    private static func springVelocity(_ screenVelocity: CGFloat, from start: CGFloat, to target: CGFloat, maxMag: CGFloat = 4.5) -> CGFloat {
+        let delta = target - start
+        guard abs(delta) > 2 else { return 0 }
+        let normalized = screenVelocity / delta
+        return max(-1.2, min(maxMag, normalized))
+    }
+
+    // MARK: - Animators
+
+    private func animateNeighbor(toAlpha targetAlpha: CGFloat, toOffset targetOffset: CGFloat, side: Int) {
+        neighborLink?.invalidate()
+        let startOffset = neighborSlideAlpha < 0.05 ? CGFloat(side) * 56 : neighborSlideOffset
+        let startAlpha = neighborSlideAlpha
+        let startTime = CACurrentMediaTime()
+        let duration: CFTimeInterval = 0.18
+        let link = CADisplayLink(target: DisplayProxy { [weak self] link in
+            guard let self, self.mode == .dragging else {
+                link.invalidate()
+                return
+            }
+            let elapsed = CACurrentMediaTime() - startTime
+            let t = min(1, elapsed / duration)
+            let eased = 1 - pow(1 - t, 3)
+            self.neighborSlideOffset = startOffset + (targetOffset - startOffset) * eased
+            self.neighborSlideAlpha = startAlpha + (targetAlpha - startAlpha) * eased
+            self.applyCurrentNeighborTransform()
+            if t >= 1 {
+                link.invalidate()
+                self.neighborLink = nil
+                if targetAlpha == 0 {
+                    self.visiblyPeekingSide = 0
+                    self.applyCurrentNeighborTransform()
+                }
+            }
+        }, selector: #selector(DisplayProxy.step(_:)))
+        link.add(to: .main, forMode: .common)
+        neighborLink = link
+    }
+
+    private func applyCurrentNeighborTransform() {
+        let activeIdx = activeIndex
+        let side = visiblyPeekingSide
+        let targetIdx = activeIdx + side
+        let hasNext = activeIdx + 1 < tabs.count
+        if side == 0 {
+            for (idx, tab) in tabs.enumerated() where idx != activeIdx {
+                cardViews[tab.id]?.isHidden = true
+            }
+            ghostNewTabCard.isHidden = true
+            return
+        }
+        let rect = lastNeighborCardRect.offsetBy(dx: neighborSlideOffset, dy: 0)
+        if side == 1 && !hasNext {
+            ghostNewTabCard.isHidden = false
+            ghostNewTabCard.alpha = neighborSlideAlpha
+            ghostNewTabCard.applyFrame(
+                rect,
+                cornerRadius: lastNeighborCorner,
+                nameAlpha: neighborSlideAlpha,
+                shadowAlpha: 0.18
+            )
+        } else if tabs.indices.contains(targetIdx), let card = cardViews[tabs[targetIdx].id] {
+            card.isHidden = false
+            card.alpha = neighborSlideAlpha
+            card.applyFrame(
+                rect,
+                cornerRadius: lastNeighborCorner,
+                nameAlpha: neighborSlideAlpha,
+                shadowAlpha: 0.18
+            )
+        }
+    }
+
+    private func prepareCardsForTransition() {
+        for tab in tabs {
+            if tab.id == activeID, !tab.isBlank, let fresh = tab.now() {
+                tab.keep(fresh)
+            }
+            cardViews[tab.id]?.configure(
+                tab: tab,
+                live: tab.id == activeID,
+                hidden: locked && tab.isPrivate
+            )
+        }
+    }
+
+    private func placeAllCardsAtFullScreenStart(centerIndex: Int) {
+        for (idx, tab) in tabs.enumerated() {
+            guard let card = cardViews[tab.id] else { continue }
+            if card.superview !== self { addSubview(card) }
+            card.isHidden = false
+            card.alpha = idx == centerIndex ? 1 : 0
+            let offset = CGFloat(idx - centerIndex) * (screenW + cardGap)
+            card.applyFrame(
+                CGRect(x: offset, y: 0, width: screenW, height: screenH),
+                cornerRadius: 40,
+                nameAlpha: 0,
+                shadowAlpha: 0
+            )
+        }
+    }
+
+    private func animateToSwitcher(initialVelocity: CGPoint, notifySwiftUI: Bool) {
+        transitionToken += 1
+        settleLink?.invalidate()
+        settleLink = nil
+        switcherSettleStart = 0
+        switcherSettleFrom.removeAll()
+        activeAnimator?.stopAnimation(true)
+        mode = .animating
+        ghostNewTabCard.isHidden = true
+
+        if notifySwiftUI {
+            showingTabs = true
+            onShowingTabsChange?(true)
+        }
+
+        let centerIdx = activeIndex
+        let centerFloat = CGFloat(centerIdx)
+
+        scrollView.isScrollEnabled = true
+        let contentW = switcherLeftMargin * 2 + CGFloat(max(0, tabs.count - 1)) * switcherStep + switcherCardW
+        scrollView.contentSize = CGSize(width: max(screenW, contentW), height: screenH)
+        scrollView.contentOffset = CGPoint(x: CGFloat(centerIdx) * switcherStep, y: 0)
+        lastScrollTickIndex = centerIdx
+        let viewportLeft = scrollView.contentOffset.x + switcherLeftMargin
+
+        for (idx, tab) in tabs.enumerated() {
+            guard let card = cardViews[tab.id] else { continue }
+            card.layer.zPosition = CGFloat(idx)
+            card.interactive = true
+            card.transform = .identity
+            if card.superview === self && !card.isHidden {
+                let inScroll = scrollView.convert(card.frame, from: self)
+                scrollView.addSubview(card)
+                card.frame = inScroll
+            } else if card.superview !== scrollView || card.isHidden {
+                scrollView.addSubview(card)
+                let slot = switcherSlot(index: idx, centerFloat: centerFloat, viewportLeft: viewportLeft)
+                let entryDx: CGFloat = idx < centerIdx ? -screenW * 0.35 : (idx > centerIdx ? screenW * 0.55 : 0)
+                card.applyFrame(
+                    slot.rect.offsetBy(dx: entryDx, dy: 0),
+                    cornerRadius: 22,
+                    nameAlpha: 0,
+                    shadowAlpha: 0
+                )
+                card.alpha = 0
+                card.isHidden = slot.hidden
+            }
+        }
+
+        let centerSlot = switcherSlot(index: centerIdx, centerFloat: centerFloat, viewportLeft: viewportLeft)
+        let activeFrame = tabs.indices.contains(centerIdx) ? (cardViews[tabs[centerIdx].id]?.frame ?? centerSlot.rect) : centerSlot.rect
+        let vNorm = CGVector(
+            dx: Self.springVelocity(initialVelocity.x, from: activeFrame.midX, to: centerSlot.rect.midX),
+            dy: Self.springVelocity(initialVelocity.y, from: activeFrame.minY, to: centerSlot.rect.minY)
+        )
+        let timing = UISpringTimingParameters(mass: 1, stiffness: 320, damping: 32, initialVelocity: vNorm)
+        let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+        animator.addAnimations {
+            for (idx, tab) in self.tabs.enumerated() {
+                guard let card = self.cardViews[tab.id] else { continue }
+                let slot = self.switcherSlot(index: idx, centerFloat: centerFloat, viewportLeft: viewportLeft)
+                card.isHidden = slot.hidden
+                card.alpha = slot.cardAlpha
+                card.applyFrame(
+                    slot.rect,
+                    cornerRadius: 22,
+                    nameAlpha: slot.nameAlpha,
+                    shadowAlpha: 0.18
+                )
+            }
+        }
+        animator.addCompletion { [weak self] position in
+            guard let self, position == .end, self.activeAnimator === animator, self.showingTabs else { return }
+            self.activeAnimator = nil
+            self.mode = .switcher
+            self.updateSwitcherDeckPositions()
+            Feel.land()
+        }
+        activeAnimator = animator
+        animator.startAnimation()
+    }
+
+    private func switcherSlot(index: Int, centerFloat: CGFloat, viewportLeft: CGFloat) -> (rect: CGRect, nameAlpha: CGFloat, cardAlpha: CGFloat, hidden: Bool) {
+        let d = CGFloat(index) - centerFloat
+        let cardW = switcherCardW
+        let cardH = switcherCardH
+        let offsetX: CGFloat
+        if d >= 0 {
+            offsetX = d * (cardW + cardGap)
+        } else if d > -1 {
+            offsetX = d * cardW * 0.18
+        } else {
+            offsetX = -cardW * 0.18 + (d + 1) * cardW * 0.05
+        }
+        let scale: CGFloat = d >= 0 ? 1.0 : max(0.86, 1.0 + d * 0.045)
+        let w = cardW * scale
+        let h = cardH * scale
+        let y = switcherRestTop + (cardH - h) * 0.5
+        let nameAlpha: CGFloat = d >= 0 ? 1.0 : max(0, 1.0 + d * 1.5)
+        let cardAlpha: CGFloat = 1.0
+        let hidden = (d < -4.5 || d > 2.5)
+        return (CGRect(x: viewportLeft + offsetX, y: y, width: w, height: h), nameAlpha, cardAlpha, hidden)
+    }
+
+    private func updateSwitcherDeckPositions() {
+        let step = max(1, switcherStep)
+        let centerFloat = scrollView.contentOffset.x / step
+        let viewportLeft = scrollView.contentOffset.x + switcherLeftMargin
+        let settleT: CGFloat
+        if switcherSettleStart > 0 {
+            let raw = min(1, max(0, (CACurrentMediaTime() - switcherSettleStart) / 0.22))
+            settleT = CGFloat(1 - pow(1 - raw, 3))
+        } else {
+            settleT = 1
+        }
+        let scrollDx = scrollView.contentOffset.x - switcherSettleStartOffset
+
+        for (idx, tab) in tabs.enumerated() {
+            guard let card = cardViews[tab.id] else { continue }
+            if card.superview !== scrollView { scrollView.addSubview(card) }
+            card.layer.zPosition = CGFloat(idx)
+            card.interactive = true
+            let slot = switcherSlot(index: idx, centerFloat: centerFloat, viewportLeft: viewportLeft)
+            card.isHidden = slot.hidden
+            if settleT < 1, let from = switcherSettleFrom[tab.id] {
+                let fromX = from.rect.minX + scrollDx
+                let rect = CGRect(
+                    x: fromX + (slot.rect.minX - fromX) * settleT,
+                    y: from.rect.minY + (slot.rect.minY - from.rect.minY) * settleT,
+                    width: from.rect.width + (slot.rect.width - from.rect.width) * settleT,
+                    height: from.rect.height + (slot.rect.height - from.rect.height) * settleT
+                )
+                card.alpha = from.alpha + (slot.cardAlpha - from.alpha) * settleT
+                card.applyFrame(
+                    rect,
+                    cornerRadius: 22,
+                    nameAlpha: slot.nameAlpha * settleT,
+                    shadowAlpha: 0.18
+                )
+            } else {
+                card.alpha = slot.cardAlpha
+                card.applyFrame(
+                    slot.rect,
+                    cornerRadius: 22,
+                    nameAlpha: slot.nameAlpha,
+                    shadowAlpha: 0.18
+                )
+            }
+        }
+        if settleT >= 1 && switcherSettleStart > 0 {
+            switcherSettleStart = 0
+            switcherSettleFrom.removeAll()
+            settleLink?.invalidate()
+            settleLink = nil
+        }
+    }
+
+    private func installCardsInScrollView(centerIndex: Int) {
+        scrollView.isScrollEnabled = true
+        let contentW = switcherLeftMargin * 2 + CGFloat(max(0, tabs.count - 1)) * switcherStep + switcherCardW
+        scrollView.contentSize = CGSize(width: max(screenW, contentW), height: screenH)
+        scrollView.contentOffset = CGPoint(x: CGFloat(centerIndex) * switcherStep, y: 0)
+        lastScrollTickIndex = centerIndex
+        updateSwitcherDeckPositions()
+    }
+
+    private func layoutSwitcher(animated: Bool) {
+        let contentW = switcherLeftMargin * 2 + CGFloat(max(0, tabs.count - 1)) * switcherStep + switcherCardW
+        scrollView.contentSize = CGSize(width: max(screenW, contentW), height: screenH)
+        let maxOffset = max(0, scrollView.contentSize.width - screenW)
+        if scrollView.contentOffset.x > maxOffset {
+            scrollView.setContentOffset(CGPoint(x: maxOffset, y: 0), animated: animated)
+        }
+        if animated {
+            let animator = UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.84) {
+                self.updateSwitcherDeckPositions()
+            }
+            animator.startAnimation()
+        } else {
+            updateSwitcherDeckPositions()
+        }
+    }
+
+    private func animateToFullScreen(
+        targetIndex: Int,
+        isNewTab: Bool,
+        initialVelocity: CGPoint,
+        notifySwiftUI: Bool
+    ) {
+        let wasAnimating = (mode == .animating)
+        transitionToken += 1
+        let token = transitionToken
+        settleLink?.invalidate()
+        settleLink = nil
+        switcherSettleStart = 0
+        switcherSettleFrom.removeAll()
+        activeAnimator?.stopAnimation(true)
+        mode = .animating
+        scrollView.isScrollEnabled = false
+        scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+
+        if notifySwiftUI || showingTabs {
+            showingTabs = false
+            onShowingTabsChange?(false)
+        }
+
+        for tab in tabs {
+            guard let card = cardViews[tab.id] else { continue }
+            card.layer.zPosition = 0
+            card.interactive = false
+            card.transform = .identity
+            if card.superview === scrollView {
+                let rawFrame = (wasAnimating ? card.layer.presentation()?.frame : nil) ?? card.frame
+                let converted = convert(rawFrame, from: scrollView)
+                addSubview(card)
+                card.frame = converted
+            } else if wasAnimating, let pres = card.layer.presentation()?.frame {
+                card.frame = pres
+            }
+        }
+
+        let targetTab = (!isNewTab && tabs.indices.contains(targetIndex)) ? tabs[targetIndex] : nil
+        let fromSwitcher = notifySwiftUI
+        let startFrame: CGRect = {
+            if isNewTab {
+                return ghostNewTabCard.isHidden ? CGRect(x: screenW, y: 0, width: screenW, height: screenH) : ghostNewTabCard.frame
+            } else if let targetTab, let card = cardViews[targetTab.id] {
+                return card.frame
+            }
+            return .zero
+        }()
+        let vNorm: CGVector
+        if fromSwitcher {
+            let remaining = max(0.15, startFrame.minY / max(1, switcherRestTop))
+            let vProgress = max(0, min(6, (initialVelocity.y / 200) / remaining))
+            vNorm = CGVector(dx: vProgress, dy: vProgress)
+        } else {
+            vNorm = CGVector(
+                dx: Self.springVelocity(initialVelocity.x, from: startFrame.minX, to: 0),
+                dy: Self.springVelocity(initialVelocity.y, from: startFrame.minY, to: 0)
+            )
+        }
+        let timing = UISpringTimingParameters(mass: 1, stiffness: 320, damping: 32, initialVelocity: vNorm)
+        let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+
+        targetTab?.wake()
+        if let targetTab, targetTab.id != activeID {
+            activeID = targetTab.id
+            onSelectTab?(targetTab)
+        }
+        let gapW = screenW + cardGap
+
+        animator.addAnimations {
+            if isNewTab {
+                let lastIdx = max(0, self.tabs.count - 1)
+                if self.tabs.indices.contains(lastIdx), let lastCard = self.cardViews[self.tabs[lastIdx].id] {
+                    lastCard.applyFrame(
+                        CGRect(x: -gapW, y: 0, width: self.screenW, height: self.screenH),
+                        cornerRadius: 40,
+                        nameAlpha: 0,
+                        shadowAlpha: 0
+                    )
+                }
+                self.ghostNewTabCard.applyFrame(
+                    CGRect(x: 0, y: 0, width: self.screenW, height: self.screenH),
+                    cornerRadius: 40,
+                    nameAlpha: 0,
+                    shadowAlpha: 0
+                )
+            } else if fromSwitcher {
+                for (idx, tab) in self.tabs.enumerated() {
+                    guard let card = self.cardViews[tab.id] else { continue }
+                    if idx == targetIndex {
+                        card.alpha = 1
+                        card.applyFrame(
+                            CGRect(x: 0, y: 0, width: self.screenW, height: self.screenH),
+                            cornerRadius: 40,
+                            nameAlpha: 0,
+                            shadowAlpha: 0
+                        )
+                    } else {
+                        card.alpha = 0
+                    }
+                }
+                self.ghostNewTabCard.alpha = 0
+            } else {
+                for (idx, tab) in self.tabs.enumerated() {
+                    guard let card = self.cardViews[tab.id] else { continue }
+                    let delta = CGFloat(idx - targetIndex)
+                    if abs(delta) <= 1.1 {
+                        card.alpha = 1
+                        card.applyFrame(
+                            CGRect(x: delta * gapW, y: 0, width: self.screenW, height: self.screenH),
+                            cornerRadius: 40,
+                            nameAlpha: 0,
+                            shadowAlpha: 0
+                        )
+                    } else {
+                        card.alpha = 0
+                    }
+                }
+                self.ghostNewTabCard.alpha = 0
+            }
+        }
+
+        animator.addCompletion { [weak self] _ in
+            guard let self, self.activeAnimator === animator else { return }
+            self.activeAnimator = nil
+            if isNewTab {
+                self.onNewTab?()
+            }
+            Feel.land()
+            self.onActiveChange?(false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard self.transitionToken == token, self.mode == .animating else { return }
+                UIView.animate(withDuration: 0.08, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    self.alpha = 0
+                } completion: { _ in
+                    guard self.transitionToken == token, self.mode == .animating else { return }
+                    self.ghostNewTabCard.isHidden = true
+                    self.mode = .idle
+                    self.isHidden = true
+                    self.alpha = 1
+                }
+            }
+        }
+
+        if let targetTab, let card = cardViews[targetTab.id] {
+            card.layer.zPosition = 1000
+            bringSubviewToFront(card)
+        }
+        if isNewTab {
+            bringSubviewToFront(ghostNewTabCard)
+        }
+
+        activeAnimator = animator
+        animator.startAnimation()
+    }
+
+    // MARK: - Switcher Card Actions
+
+    private func pickCard(_ tab: Tab) {
+        guard (mode == .switcher || (mode == .animating && showingTabs)), let idx = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        Feel.tick()
+        animateToFullScreen(targetIndex: idx, isNewTab: false, initialVelocity: .zero, notifySwiftUI: true)
+    }
+
+    private func closeCard(_ tab: Tab) {
+        guard mode == .switcher || (mode == .animating && showingTabs) else { return }
+        Feel.tick()
+        onCloseTab?(tab)
+    }
+
+    // MARK: - UIScrollViewDelegate
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard mode == .switcher, pullStartRect == .zero else { return }
+        updateSwitcherDeckPositions()
+        let idx = Int((scrollView.contentOffset.x / max(1, switcherStep)).rounded())
+        if let last = lastScrollTickIndex, last != idx {
+            Feel.tick()
+        }
+        lastScrollTickIndex = idx
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard (mode == .switcher || (mode == .animating && showingTabs)), !tabs.isEmpty else { return }
+        if mode == .animating && showingTabs {
+            switcherSettleFrom.removeAll()
+            for tab in tabs {
+                guard let card = cardViews[tab.id] else { continue }
+                let pres = card.layer.presentation()
+                let rect = pres?.frame ?? card.frame
+                let alpha = CGFloat(pres?.opacity ?? Float(card.alpha))
+                switcherSettleFrom[tab.id] = (rect: rect, alpha: alpha)
+                card.frame = rect
+                card.alpha = alpha
+            }
+            switcherSettleStartOffset = scrollView.contentOffset.x
+            switcherSettleStart = CACurrentMediaTime()
+            activeAnimator?.stopAnimation(true)
+            activeAnimator = nil
+            mode = .switcher
+            settleLink?.invalidate()
+            let link = CADisplayLink(target: DisplayProxy { [weak self] link in
+                guard let self, self.mode == .switcher, self.switcherSettleStart > 0 else {
+                    link.invalidate()
+                    return
+                }
+                self.updateSwitcherDeckPositions()
+            }, selector: #selector(DisplayProxy.step(_:)))
+            link.add(to: .main, forMode: .common)
+            settleLink = link
+        }
+        scrollDragStartIndex = max(0, min(tabs.count - 1, Int((scrollView.contentOffset.x / max(1, switcherStep)).rounded())))
+    }
+
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard (mode == .switcher || (mode == .animating && showingTabs)), !tabs.isEmpty else { return }
+        let step = max(1, switcherStep)
+        let raw = targetContentOffset.pointee.x / step
+        let maxIdx = CGFloat(max(0, tabs.count - 1))
+        var snapped = max(0, min(maxIdx, raw.rounded()))
+        if Int(snapped) == scrollDragStartIndex && abs(velocity.x) > 0.14 {
+            let dir = velocity.x > 0 ? 1 : -1
+            snapped = max(0, min(maxIdx, CGFloat(scrollDragStartIndex + dir)))
+        }
+        targetContentOffset.pointee.x = snapped * step
+    }
+
+    // MARK: - Pull Down to Dismiss Switcher
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === pullDownPan, (mode == .switcher || (mode == .animating && showingTabs)) else { return false }
+        let v = pullDownPan.velocity(in: self)
+        return v.y > abs(v.x) * 1.5 && v.y > 0
+    }
+
+    private func freezePresentationFrames() {
+        for tab in tabs {
+            guard let card = cardViews[tab.id] else { continue }
+            if let pres = card.layer.presentation()?.frame {
+                card.frame = pres
+            }
+        }
+    }
+
+    private func beginPullDown(fromPill: Bool) {
+        let wasAnimating = (mode == .animating)
+        scrollView.isScrollEnabled = false
+        scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        if fromPill || wasAnimating {
+            pullStartIndex = wasAnimating ? activeIndex : max(0, min(tabs.count - 1, Int((scrollView.contentOffset.x / max(1, switcherStep)).rounded())))
+        } else {
+            let touchPoint = pullDownPan.location(in: self)
+            if let hitIdx = tabs.indices.reversed().first(where: { idx in
+                guard let card = cardViews[tabs[idx].id], !card.isHidden, card.alpha > 0.05 else { return false }
+                let rect = card.superview === scrollView ? convert(card.frame, from: scrollView) : card.frame
+                return rect.contains(touchPoint)
+            }) {
+                pullStartIndex = hitIdx
+            } else {
+                pullStartIndex = max(0, min(tabs.count - 1, Int((scrollView.contentOffset.x / max(1, switcherStep)).rounded())))
+            }
+        }
+        if tabs.indices.contains(pullStartIndex), let card = cardViews[tabs[pullStartIndex].id] {
+            card.transform = .identity
+            card.layer.zPosition = 1000
+            if card.superview === scrollView {
+                let rawFrame = (wasAnimating ? card.layer.presentation()?.frame : nil) ?? card.frame
+                let converted = convert(rawFrame, from: scrollView)
+                addSubview(card)
+                card.frame = converted
+            } else if let pres = card.layer.presentation()?.frame {
+                card.frame = pres
+            }
+            pullStartRect = card.frame
+            bringSubviewToFront(card)
+        } else {
+            pullStartRect = CGRect(x: switcherLeftMargin, y: switcherRestTop, width: switcherCardW, height: switcherCardH)
+        }
+    }
+
+    private func updatePullDown(dy: CGFloat) {
+        let t = min(1, max(0, dy / 200))
+        let rect = CGRect(
+            x: pullStartRect.minX + (0 - pullStartRect.minX) * t,
+            y: pullStartRect.minY + (0 - pullStartRect.minY) * t,
+            width: pullStartRect.width + (screenW - pullStartRect.width) * t,
+            height: pullStartRect.height + (screenH - pullStartRect.height) * t
+        )
+        let radius: CGFloat = 22 + (40 - 22) * t
+        if tabs.indices.contains(pullStartIndex), let card = cardViews[tabs[pullStartIndex].id] {
+            card.applyFrame(
+                rect,
+                cornerRadius: radius,
+                nameAlpha: max(0, 1 - t * 2),
+                shadowAlpha: 0.18 * (1 - t)
+            )
+        }
+    }
+
+    private func endPullDown(dy: CGFloat, vy: CGFloat) {
+        let targetIdx = pullStartIndex
+        pullStartRect = .zero
+        if dy + Self.projectFast(vy) > 70 {
+            animateToFullScreen(targetIndex: targetIdx, isNewTab: false, initialVelocity: CGPoint(x: 0, y: vy), notifySwiftUI: true)
+        } else {
+            let contentW = switcherLeftMargin * 2 + CGFloat(max(0, tabs.count - 1)) * switcherStep + switcherCardW
+            scrollView.contentSize = CGSize(width: max(screenW, contentW), height: screenH)
+            scrollView.contentOffset = CGPoint(x: CGFloat(targetIdx) * switcherStep, y: 0)
+            lastScrollTickIndex = targetIdx
+            if tabs.indices.contains(targetIdx), let card = cardViews[tabs[targetIdx].id] {
+                card.layer.zPosition = CGFloat(targetIdx)
+                if card.superview === self {
+                    let inScroll = scrollView.convert(card.frame, from: self)
+                    scrollView.addSubview(card)
+                    card.frame = inScroll
+                }
+            }
+            let timing = UISpringTimingParameters(mass: 1, stiffness: 360, damping: 34, initialVelocity: .zero)
+            let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+            animator.addAnimations {
+                self.updateSwitcherDeckPositions()
+            }
+            animator.addCompletion { [weak self] _ in
+                guard let self else { return }
+                if self.activeAnimator === animator { self.activeAnimator = nil }
+                self.scrollView.isScrollEnabled = true
+            }
+            activeAnimator = animator
+            animator.startAnimation()
+        }
+    }
+
+    @objc private func handlePullDown(_ recognizer: UIPanGestureRecognizer) {
+        guard mode == .switcher || (mode == .animating && showingTabs) else { return }
+        let dy = max(0, recognizer.translation(in: self).y)
+        let vy = recognizer.velocity(in: self).y
+
+        switch recognizer.state {
+        case .began:
+            if mode == .animating {
+                freezePresentationFrames()
+                activeAnimator?.stopAnimation(true)
+                activeAnimator = nil
+                mode = .switcher
+            }
+            beginPullDown(fromPill: false)
+        case .changed:
+            updatePullDown(dy: dy)
+        case .ended, .cancelled, .failed:
+            endPullDown(dy: dy, vy: vy)
+        default:
+            break
+        }
+    }
+}
+
+private final class DisplayProxy: NSObject {
+    let tick: (CADisplayLink) -> Void
+    init(_ tick: @escaping (CADisplayLink) -> Void) { self.tick = tick }
+    @objc func step(_ link: CADisplayLink) { tick(link) }
+}
+
+@MainActor
+private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
+    var onTap: (() -> Void)?
+    var onClose: (() -> Void)?
+    var interactive = false
+
+    private let titleRow = UIView()
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private let cardContainer = UIView()
+    private let imageView = UIImageView()
+    private let bandView = UIView()
+    private let centerSymbol = UIImageView()
+
+    private var panRecognizer: UIPanGestureRecognizer!
+    private var tapRecognizer: UITapGestureRecognizer!
+    private var swipeUpOffset: CGFloat = 0
+    private var crossedClose = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = false
+
+        titleRow.clipsToBounds = true
+        addSubview(titleRow)
+
+        iconView.contentMode = .scaleAspectFit
+        iconView.layer.cornerRadius = 3
+        iconView.clipsToBounds = true
+        titleRow.addSubview(iconView)
+
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = UIColor(Palette.ink)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleRow.addSubview(titleLabel)
+
+        cardContainer.backgroundColor = UIColor(Palette.ground)
+        cardContainer.layer.cornerCurve = .continuous
+        cardContainer.clipsToBounds = true
+        addSubview(cardContainer)
+
+        imageView.contentMode = .scaleToFill
+        imageView.clipsToBounds = true
+        cardContainer.addSubview(imageView)
+
+        cardContainer.addSubview(bandView)
+
+        centerSymbol.contentMode = .scaleAspectFit
+        centerSymbol.tintColor = UIColor(Palette.muted)
+        centerSymbol.isHidden = true
+        cardContainer.addSubview(centerSymbol)
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOffset = CGSize(width: 0, height: 6)
+        layer.shadowRadius = 16
+        layer.shadowOpacity = 0
+
+        tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        addGestureRecognizer(tapRecognizer)
+
+        panRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handleSwipeUp(_:)))
+        panRecognizer.delegate = self
+        addGestureRecognizer(panRecognizer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func updateLive(_ live: Bool) {
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: live ? .semibold : .regular)
+        titleLabel.textColor = live ? UIColor(Palette.ink) : UIColor(Palette.muted)
+    }
+
+    func configure(tab: Tab, live: Bool, hidden: Bool) {
+        updateLive(live)
+        titleLabel.text = hidden ? String(localized: "Private tab") : tab.label
+        iconView.image = hidden ? UIImage(systemName: "eyeglasses") : tab.icon
+        iconView.isHidden = (iconView.image == nil)
+
+        if hidden {
+            imageView.image = nil
+            bandView.isHidden = true
+            cardContainer.backgroundColor = UIColor(Palette.wash)
+            centerSymbol.image = UIImage(systemName: "lock.fill")
+            centerSymbol.isHidden = false
+        } else if tab.isBlank {
+            imageView.image = nil
+            bandView.isHidden = true
+            cardContainer.backgroundColor = UIColor(Palette.wash)
+            centerSymbol.image = UIImage(systemName: "plus")
+            centerSymbol.isHidden = false
+        } else if let snap = tab.snapshot {
+            imageView.image = snap
+            cardContainer.backgroundColor = UIColor(Palette.ground)
+            bandView.backgroundColor = tab.behindClock ?? .clear
+            bandView.isHidden = tab.behindClock == nil
+            centerSymbol.isHidden = true
+        } else {
+            imageView.image = nil
+            bandView.isHidden = true
+            cardContainer.backgroundColor = UIColor(Palette.wash)
+            centerSymbol.image = tab.icon
+            centerSymbol.isHidden = (tab.icon == nil)
+        }
+    }
+
+    func configureNewTabGhost() {
+        titleLabel.text = String(localized: "New tab")
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = UIColor(Palette.ink)
+        iconView.image = UIImage(systemName: "plus")
+        iconView.isHidden = false
+        imageView.image = nil
+        bandView.isHidden = true
+        cardContainer.backgroundColor = UIColor(Palette.wash)
+        centerSymbol.image = UIImage(systemName: "plus")
+        centerSymbol.isHidden = false
+    }
+
+    private var lastAppliedSize: CGSize = .zero
+    private var lastAppliedCorner: CGFloat = -1
+
+    func applyFrame(
+        _ rect: CGRect,
+        cornerRadius: CGFloat,
+        nameAlpha: CGFloat,
+        shadowAlpha: CGFloat
+    ) {
+        let sizeChanged = abs(lastAppliedSize.width - rect.width) > 0.25 || abs(lastAppliedSize.height - rect.height) > 0.25
+        let cornerChanged = abs(lastAppliedCorner - cornerRadius) > 0.1
+        frame = rect
+        titleRow.alpha = nameAlpha
+        layer.shadowOpacity = Float(shadowAlpha)
+        guard sizeChanged || cornerChanged else { return }
+        lastAppliedSize = rect.size
+        lastAppliedCorner = cornerRadius
+        let disableImplicit = (UIView.inheritedAnimationDuration == 0)
+        if disableImplicit {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+        }
+        cardContainer.frame = bounds
+        cardContainer.layer.cornerRadius = cornerRadius
+        titleRow.frame = CGRect(x: 4, y: -30, width: max(0, rect.width - 8), height: 24)
+        if iconView.isHidden {
+            titleLabel.frame = titleRow.bounds
+        } else {
+            iconView.frame = CGRect(x: 0, y: 5, width: 14, height: 14)
+            titleLabel.frame = CGRect(x: 20, y: 0, width: max(0, titleRow.bounds.width - 20), height: 24)
+        }
+        if let img = imageView.image, img.size.width > 0 {
+            let imgH = rect.width * img.size.height / img.size.width
+            imageView.frame = CGRect(x: 0, y: 0, width: rect.width, height: max(rect.height, imgH))
+        } else {
+            imageView.frame = cardContainer.bounds
+        }
+        centerSymbol.frame = CGRect(x: (rect.width - 28) / 2, y: (rect.height - 28) / 2, width: 28, height: 28)
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath
+        if disableImplicit {
+            CATransaction.commit()
+        }
+    }
+
+    @objc private func handleTap() {
+        guard interactive else { return }
+        onTap?()
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === panRecognizer, interactive else { return false }
+        let v = panRecognizer.velocity(in: self)
+        return v.y < 0 && abs(v.y) > abs(v.x) * 1.5
+    }
+
+    @objc private func handleSwipeUp(_ recognizer: UIPanGestureRecognizer) {
+        guard interactive else { return }
+        let y = recognizer.translation(in: self).y
+        let vy = recognizer.velocity(in: self).y
+        let h = max(1, bounds.height)
+
+        switch recognizer.state {
+        case .began:
+            crossedClose = false
+        case .changed:
+            let clamped = y < 0 ? y : y * 0.1
+            swipeUpOffset = clamped
+            let past = clamped < -h * 0.25
+            if past != crossedClose {
+                crossedClose = past
+                Feel.tick()
+            }
+            transform = CGAffineTransform(translationX: 0, y: clamped)
+            alpha = max(0, 1 + min(0, clamped) / (h * 1.4))
+        case .ended, .cancelled, .failed:
+            let landing = y + Motion.project(vy) * 0.35
+            if landing < -h * 0.25 {
+                let targetY = -h * 1.4
+                let dist = targetY - swipeUpOffset
+                let vNorm = abs(dist) > 1 ? max(-6, min(6, vy / dist)) : 0
+                let timing = UISpringTimingParameters(dampingRatio: 0.9, initialVelocity: CGVector(dx: 0, dy: vNorm))
+                let anim = UIViewPropertyAnimator(duration: 0.3, timingParameters: timing)
+                anim.addAnimations {
+                    self.transform = CGAffineTransform(translationX: 0, y: targetY)
+                    self.alpha = 0
+                }
+                anim.addCompletion { [weak self] _ in
+                    self?.onClose?()
+                }
+                anim.startAnimation()
+            } else {
+                let vNorm = abs(swipeUpOffset) > 1 ? max(-6, min(6, -vy / swipeUpOffset)) : 0
+                let timing = UISpringTimingParameters(dampingRatio: 0.84, initialVelocity: CGVector(dx: 0, dy: vNorm))
+                let anim = UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
+                anim.addAnimations {
+                    self.transform = .identity
+                    self.alpha = 1
+                }
+                anim.startAnimation()
+                swipeUpOffset = 0
+            }
+        default:
+            break
+        }
+    }
+}

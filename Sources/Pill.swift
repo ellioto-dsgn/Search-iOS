@@ -362,12 +362,8 @@ struct Pill: View {
             axis = .none
             if chrome.fold > 0 { chrome.unfold(animated: true) }
         case .changed:
-            if axis == .none, hypot(moved.x, moved.y) > 6 {
-                if over || (moved.y > 0 && abs(moved.y) > abs(moved.x) * 1.4) {
-                    axis = .ignored
-                } else {
-                    axis = .grab
-                }
+            if axis == .none {
+                axis = over ? (moved.y > 0 ? .grab : .ignored) : .grab
             }
             if axis == .grab {
                 grab(CGSize(width: moved.x, height: moved.y))
