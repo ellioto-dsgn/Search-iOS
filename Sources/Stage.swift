@@ -398,9 +398,11 @@ struct Zoom: View, Animatable {
     /// Animated as one number, so every part of it (size, crop, corners,
     /// place) moves together on the same curve, never apart.
     var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+    var walk: CGFloat = 0
+    var dragY: CGFloat = 0
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(progress, AnimatablePair(walk, dragY)) }
+        set { progress = newValue.first; walk = newValue.second.first; dragY = newValue.second.second }
     }
     let screen: CGSize
     /// Where the page starts across: past the Duo's rail when it is on the
@@ -414,13 +416,14 @@ struct Zoom: View, Animatable {
     var nameAbove = false
 
     var body: some View {
-        let p = max(0, min(1, progress))
+        let p = max(0, progress)
+        let clamped = min(1, p)
         let end = target.width / max(1, screen.width)
         let scale = 1 + (end - 1) * p
         // The card's height, at the screen's width.
         let cut = target.height / max(0.01, end)
         let height = screen.height + (cut - screen.height) * p
-        let radius = (18 * p) / max(0.01, scale)
+        let radius = ((nameAbove ? 22 : 18) * clamped) / max(0.01, scale)
         ZStack(alignment: .top) {
             Palette.ground
             if let image, image.size.width > 0 {
@@ -436,7 +439,7 @@ struct Zoom: View, Animatable {
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .shadow(color: .black.opacity(0.14 * Double(p)), radius: 12 / max(0.01, scale), y: 4 / max(0.01, scale))
         .scaleEffect(scale, anchor: .topLeading)
-        .offset(x: x0 + (target.minX - x0) * p, y: target.minY * p)
+        .offset(x: x0 + (target.minX - x0) * p + walk * (1 - clamped), y: target.minY * p + dragY * (1 - clamped))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay(alignment: .topLeading) {
             if let tab {
@@ -446,13 +449,13 @@ struct Zoom: View, Animatable {
                 if nameAbove {
                     CardName(tab: tab, live: true)
                         .frame(width: target.width, height: 30, alignment: .leading)
-                        .offset(x: x0 + (target.minX - x0) * p, y: target.minY * p - 30)
+                        .offset(x: x0 + (target.minX - x0) * p + walk * (1 - clamped), y: target.minY * p + dragY * (1 - clamped) - 30)
                         .opacity(Double(max(0, min(1, (p - 0.15) / 0.6))))
                 } else {
                 CardName(tab: tab, live: true)
                     .frame(width: target.width)
-                    .offset(x: x0 + (target.minX - x0) * p + (screen.width * scale - target.width) / 2,
-                            y: target.minY * p + height * scale + 7)
+                    .offset(x: x0 + (target.minX - x0) * p + walk * (1 - clamped) + (screen.width * scale - target.width) / 2,
+                            y: target.minY * p + dragY * (1 - clamped) + height * scale + 7)
                     .opacity(Double(max(0, min(1, (p - 0.15) / 0.6))))
                 }
             }

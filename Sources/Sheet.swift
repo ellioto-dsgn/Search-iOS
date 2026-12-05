@@ -557,7 +557,7 @@ struct Sheet: View {
                         ))
                         .zIndex(Double(index))
                         .transition(.asymmetric(
-                            insertion: .scale(scale: 0.9).combined(with: .opacity),
+                            insertion: .identity,
                             removal: .move(edge: .top).combined(with: .opacity)
                         ))
                     }
@@ -606,10 +606,11 @@ struct Sheet: View {
             .onEnded { value in
                 defer { deckSideways = nil; deckFrom = nil }
                 guard deckSideways == true else { return }
-                let thrown = deckAt - value.velocity.width / width * 0.25
+                let speed = -value.velocity.width / width
+                let thrown = deckAt + Motion.project(speed) * 0.35
                 let last = CGFloat(max(0, count - 1))
                 let target = max(0, min(last, thrown.rounded()))
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { deckAt = target }
+                withAnimation(Motion.thrown(velocity: speed, distance: target - deckAt)) { deckAt = target }
             }
     }
 
@@ -1199,12 +1200,17 @@ struct Sheet: View {
                     .onEnded { value in
                         defer { upward = nil }
                         guard upward == true else { return }
-                        let landing = value.translation.height + value.velocity.height * 0.2
+                        let landing = value.translation.height + Motion.project(value.velocity.height) * 0.35
                         if landing < -height * 0.25 {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.95)) { lift = -height * 1.4 }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { close() }
+                            let target = -height * 1.4
+                            withAnimation(Motion.thrown(velocity: value.velocity.height, distance: target - lift),
+                                          completionCriteria: .logicallyComplete) {
+                                lift = target
+                            } completion: {
+                                close()
+                            }
                         } else {
-                            withAnimation(Motion.bouncy) { lift = 0 }
+                            withAnimation(Motion.thrown(velocity: value.velocity.height, distance: -lift)) { lift = 0 }
                         }
                     }
             )
