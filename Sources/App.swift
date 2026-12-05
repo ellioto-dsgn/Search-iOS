@@ -159,6 +159,7 @@ struct ContentView: View {
                                 activeID: browser.activeID,
                                 showingTabs: browser.showingTabs,
                                 locked: browser.locked,
+                                layout: stageLayout,
                                 topInset: geo.safeAreaInsets.top,
                                 bottomInset: geo.safeAreaInsets.bottom,
                                 topRoom: topRoom,
@@ -182,7 +183,7 @@ struct ContentView: View {
                             .frame(width: page.width, height: page.height)
                             .ignoresSafeArea()
                         }
-                        .allowsHitTesting(browser.showingTabs)
+                        .allowsHitTesting(browser.showingTabs && stageLayout != .list)
                         .opacity(browser.editing ? 0 : 1)
                         .zIndex(2)
                 }
@@ -605,15 +606,19 @@ struct ContentView: View {
             anchor: zoomTarget,
             screen: screen,
             pageX: pageX,
-            hideCards: useSafariStage
+            hideCards: useSafariStage && stageLayout != .list
         )
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(browser.showingTabs)
         .accessibilityHidden(!browser.showingTabs)
     }
 
+    private var stageLayout: StageLayout {
+        !prefs.tabCards ? .list : prefs.tabDeck ? .deck : .grid
+    }
+
     private var useSafariStage: Bool {
-        prefs.tabCards && prefs.tabDeck && browser.active?.pin == nil
+        browser.active?.pin == nil
     }
 
     /// The page is in the air, between the screen and its card (only once released or over the sheet).
