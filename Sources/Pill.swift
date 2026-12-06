@@ -20,10 +20,6 @@ struct Pill: View {
     var tabs: () -> Void
     var hold: () -> Void
     var closeAll: () -> Void = {}
-    var walk: (CGFloat) -> Void = { _ in }
-    var walked: (CGFloat, CGFloat) -> Void = { _, _ in }
-    var lift: (CGFloat) -> Void = { _ in }
-    var lifted: (CGFloat, CGFloat) -> Void = { _, _ in }
     var grab: (CGSize) -> Void = { _ in }
     var grabbed: (CGSize, CGSize) -> Void = { _, _ in }
     /// Whether the pill's shape is the one the field takes its place from

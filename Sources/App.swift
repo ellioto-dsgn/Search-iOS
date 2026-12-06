@@ -89,11 +89,6 @@ struct ContentView: View {
     @State private var liftFrom: CGFloat = 0
     /// A finger is walking or lifting the page.
     @State private var dragging = false
-    /// When the finger last moved the lift, and where to: a lift whose end
-    /// never comes (a second finger dragging a picture took the touches) is
-    /// let go from there, not left half open with the page frozen under it.
-    @State private var liftSeen = Date.distantPast
-    @State private var liftLast: CGFloat = 0
     /// The tabs are on their way, up or down, let go of: the page stays
     /// in the air until they land, whatever `lift` already says.
     @State private var moving = false
@@ -143,6 +138,7 @@ struct ContentView: View {
                 // The cards and the pins, under the page as it shrinks.
                 sheet(.tabs, size: CGSize(width: width, height: geo.size.height), screen: page, pageX: pageX)
                     .animation(useSafariStage ? (still ? Motion.quick : Motion.settle) : nil, value: browser.showingTabs)
+                    .zIndex(stageLayout == .list ? 1 : 0)
 
                 if useSafariStage {
                     let rise: CGFloat = !rail.on && browser.safe.top > 70 ? browser.safe.top - 26 : 0
@@ -169,7 +165,7 @@ struct ContentView: View {
                                 controller: stageController,
                                 onActiveChange: { active in stageActive = active },
                                 onHeadingChange: { next in stageHeading = next },
-                                onShowingTabsChange: { open in
+                                onShowingTabsChange: { open, _ in
                                     if browser.showingTabs != open {
                                         withAnimation(still ? Motion.quick : Motion.settle) {
                                             browser.showingTabs = open
@@ -185,7 +181,7 @@ struct ContentView: View {
                         }
                         .allowsHitTesting(browser.showingTabs && stageLayout != .list)
                         .opacity(browser.editing ? 0 : 1)
-                        .zIndex(2)
+                        .zIndex(stageLayout == .list && !stageActive ? 0 : 2)
                 }
 
                 // The page on its way into its card, or out of it: over the
@@ -398,6 +394,12 @@ struct ContentView: View {
         // follows it (above), and the pill stays under it, as Safari's does,
         // when a page's own form raises it.
         .ignoresSafeArea(.keyboard)
+        .onChange(of: useSafariStage) { _, on in
+            if !on {
+                stageActive = false
+                stageHeading = nil
+            }
+        }
         .onChange(of: browser.showingTabs) { _, open in
             if useSafariStage { return }
             let target: CGFloat = open ? 1 : 0
@@ -774,8 +776,6 @@ struct ContentView: View {
         guard !landing else { return }
         let first = !dragging
         dragging = true
-        liftSeen = Date()
-        liftLast = moved.height
         if frozen == nil {
             freeze()
             guard frozen != nil else {
@@ -868,118 +868,7 @@ struct ContentView: View {
         settle(open: false, speed: -speed.height)
     }
 
-    private func walking(_ moved: CGFloat, width: CGFloat) {
-        guard !landing else { return }
-        dragging = true
-        if frozen == nil {
-            freeze()
-            guard frozen != nil else { walkFrom = moved; return }
-            walkFrom = 0
-        }
-        let moved = moved - walkFrom
-        let reach = moved < 0 ? 1 : -1
-        // Past the first page there is nothing: the page gives, and comes
-        // back. Past the last there is a new one.
-        let open = browser.neighbour(reach) != nil || reach == 1
-        let next = open ? moved : moved * 0.25
-        let crossed = abs(next) > width * 0.33
-        if crossed != (abs(walk) > width * 0.33) { Feel.cross() }
-        walk = next
-    }
-
-    private func walked(_ moved: CGFloat, speed: CGFloat, width: CGFloat) {
-        dragging = false
-        guard !landing else { return }
-        guard frozen != nil else { return }
-        let moved = moved - walkFrom
-        let reach = moved < 0 ? 1 : -1
-        let there = browser.neighbour(reach)
-        let open = there != nil || reach == 1
-        let landingAt = moved + Motion.project(speed) * 0.35
-        let flick = abs(speed) > 350 && abs(moved) > 20 && (speed < 0) == (moved < 0)
-        let crossed = abs(landingAt) > width * 0.33 && (landingAt < 0) == (moved < 0)
-        guard open, crossed || flick else {
-            withAnimation(Motion.thrown(velocity: speed, distance: -walk)) { walk = 0 } completion: {
-                thaw()
-            }
-            return
-        }
-        let end = CGFloat(-reach) * (width + Metrics.gap)
-        landing = true
-        withAnimation(still ? Motion.quick : Motion.thrown(velocity: speed, distance: end - walk)) {
-            walk = end
-        } completion: {
-            var now = Transaction()
-            now.disablesAnimations = true
-            withTransaction(now) {
-                if let there {
-                    frozen = there.snapshot ?? UIImage()
-                    frozenID = there.id
-                    browser.select(there)
-                } else {
-                    browser.newTab()
-                    frozen = nil
-                }
-                Feel.land()
-                walk = 0
-                landing = false
-                if frozen != nil {
-                    DispatchQueue.main.async { self.thaw() }
-                }
-            }
-        }
-    }
-
     // MARK: - the sheet
-
-    private func lifting(_ moved: CGFloat) {
-        let first = !dragging
-        dragging = true
-        liftSeen = Date()
-        liftLast = moved
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            guard dragging, Date().timeIntervalSince(liftSeen) >= 1.9 else { return }
-            lifted(liftLast, speed: 0)
-        }
-        // Over the tabs the bar takes them away, down.
-        if browser.showingTabs {
-            lift = 1 - max(0, moved) / travel
-            return
-        }
-        if frozen == nil {
-            freeze()
-            // Pictured at once: the page goes from where the finger set
-            // off. Waited for: from where the finger is when it comes.
-            guard frozen != nil else { liftFrom = moved; return }
-            liftFrom = 0
-        } else if first {
-            // Caught while still settling back into the page: it goes on
-            // from where it is, not from where the last drag left off.
-            liftFrom = moved + max(0, lift) * travel
-        }
-        let up = -(moved - liftFrom)
-        let was = lift
-        lift = up <= travel ? max(0, up / travel) : 1 + Self.give(up - travel) / travel
-        // Felt where letting go would bring the tabs up.
-        if (was > 0.3) != (lift > 0.3) { Feel.cross() }
-    }
-
-    private func lifted(_ moved: CGFloat, speed: CGFloat) {
-        dragging = false
-        if browser.showingTabs {
-            dropped(max(0, moved), speed: speed)
-            return
-        }
-        // No picture yet (or already let go of): nothing went up, so all
-        // that's left is to be sure nothing stays half up. A drag cut short
-        // by a sheet over the app (the photo picker took the touches) left
-        // the tabs' bar over the page in place of the pill (TestFlight).
-        guard frozen != nil else {
-            if lift != 0 { settle(open: false, speed: 0) }
-            return
-        }
-        settle(open: Self.goes(lift, up: -speed, opening: true), speed: -speed)
-    }
 
     private func dropped(_ moved: CGFloat, speed: CGFloat) {
         settle(open: Self.goes(lift, up: -speed, opening: false), speed: -speed)

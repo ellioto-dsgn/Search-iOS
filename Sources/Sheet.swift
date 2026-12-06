@@ -913,13 +913,14 @@ struct Sheet: View {
                         shift = dx
                         if was != (abs(shift) > reach) { Feel.tick() }
                     case .ended:
-                        let landing = dx + pan.velocity(in: pan.view).x * 0.1
+                        let vx = pan.velocity(in: pan.view).x
+                        let landing = dx + vx * 0.1
                         if landing < -reach {
                             close()
                         } else if landing > reach {
                             pin()
                         }
-                        withAnimation(Motion.settle) { shift = 0 }
+                        withAnimation(Motion.thrown(velocity: vx, distance: -shift)) { shift = 0 }
                     case .cancelled, .failed:
                         withAnimation(Motion.settle) { shift = 0 }
                     default: break
@@ -1077,10 +1078,10 @@ struct Sheet: View {
                     if x + speed * 0.15 < -reach {
                         flyOff(to: -420, speed: speed)
                     } else {
-                        withAnimation(Motion.bouncy) { shift = 0 }
+                        withAnimation(Motion.thrown(velocity: speed, distance: -shift)) { shift = 0 }
                     }
                 case .cancelled, .failed:
-                    withAnimation(Motion.bouncy) { shift = 0 }
+                    withAnimation(Motion.settle) { shift = 0 }
                 default: break
                 }
             })

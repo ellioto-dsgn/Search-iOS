@@ -483,10 +483,6 @@ final class SafariStageController {
     func grabbed(_ moved: CGSize, speed: CGSize, width: CGFloat) {
         view?.grabbed(moved, speed: speed, width: width)
     }
-
-    func setShowingTabs(_ open: Bool) {
-        view?.setShowingTabs(open)
-    }
 }
 
 struct SafariStage: UIViewRepresentable {
@@ -505,7 +501,7 @@ struct SafariStage: UIViewRepresentable {
 
     var onActiveChange: (Bool) -> Void
     var onHeadingChange: (String?) -> Void
-    var onShowingTabsChange: (Bool) -> Void
+    var onShowingTabsChange: (Bool, CGFloat) -> Void
     var onSelectTab: (Tab) -> Void
     var onNewTab: () -> Void
     var onCloseTab: (Tab) -> Void
@@ -546,7 +542,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
     var onActiveChange: ((Bool) -> Void)?
     var onHeadingChange: ((String?) -> Void)?
-    var onShowingTabsChange: ((Bool) -> Void)?
+    var onShowingTabsChange: ((Bool, CGFloat) -> Void)?
     var onSelectTab: ((Tab) -> Void)?
     var onNewTab: (() -> Void)?
     var onCloseTab: ((Tab) -> Void)?
@@ -616,6 +612,12 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        neighborLink?.invalidate()
+        settleLink?.invalidate()
+        activeAnimator?.stopAnimation(true)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -748,23 +750,43 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
             )
         }
 
-        if mode == .switcher && showingTabs {
+        if (mode == .switcher || mode == .animating) && showingTabs {
             if layoutChanged {
+                activeAnimator?.stopAnimation(true)
+                activeAnimator = nil
+                mode = .switcher
                 if layout == .list {
+                    scrollView.isScrollEnabled = false
                     isHidden = true
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.layout == .list else { return }
                         self.onActiveChange?(false)
                     }
                 } else {
+                    scrollView.isScrollEnabled = true
+                    prepareCardsForTransition()
                     isHidden = false
                     alpha = 1
                     configureScrollViewForLayout(centerIndex: activeIndex)
+                    for tab in tabs {
+                        guard let card = cardViews[tab.id] else { continue }
+                        card.transform = .identity
+                        if card.superview !== scrollView {
+                            let inScroll = convert(card.frame, to: scrollView)
+                            scrollView.addSubview(card)
+                            card.frame = inScroll
+                            card.layoutIfNeeded()
+                        }
+                    }
                     layoutSwitcher(animated: true)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.layout != .list else { return }
+                        self.onActiveChange?(true)
+                    }
                 }
-            } else if orderChanged {
+            } else if mode == .switcher && orderChanged {
                 layoutSwitcher(animated: true)
-            } else if activeChanged {
+            } else if mode == .switcher && activeChanged {
                 for tab in tabs {
                     cardViews[tab.id]?.updateLive(tab.id == activeID)
                 }
@@ -802,6 +824,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                     let inSelf = card.superview === scrollView ? convert(rawFrame, from: scrollView) : rawFrame
                     if card.superview !== self { addSubview(card) }
                     card.frame = inSelf
+                    card.layoutIfNeeded()
                 }
                 activeAnimator?.stopAnimation(true)
                 activeAnimator = nil
@@ -953,7 +976,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         }
 
         let nextHeading: String?
-        if up < 24 && abs(effectiveDx) > screenW * 0.33 {
+        if up < 24 && abs(effectiveDx) > screenW * 0.14 {
             if effectiveDx > 0, hasPrev {
                 nextHeading = tabs[activeIdx - 1].short
             } else if effectiveDx < 0 {
@@ -1093,11 +1116,19 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
     /// Normalizes screen-space velocity into UIKit UISpringTimingParameters units (fraction of remaining distance per second),
     /// capping opposing velocity so fast overshoots round off smoothly instead of snapping back.
-    private static func springVelocity(_ screenVelocity: CGFloat, from start: CGFloat, to target: CGFloat, maxMag: CGFloat = 4.0) -> CGFloat {
+    private static func springVelocity(_ screenVelocity: CGFloat, from start: CGFloat, to target: CGFloat, maxMag: CGFloat = 3.5) -> CGFloat {
         let delta = target - start
-        guard abs(delta) > 2 else { return 0 }
+        guard abs(delta) > 4 else { return 0 }
         let normalized = screenVelocity / delta
-        return max(-0.4, min(maxMag, normalized))
+        return max(-0.3, min(maxMag, normalized))
+    }
+
+    private static func makeSpringAnimator(stiffness: CGFloat, damping: CGFloat, initialVelocity: CGVector) -> UIViewPropertyAnimator {
+        if UIAccessibility.isReduceMotionEnabled {
+            return UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+        }
+        let timing = UISpringTimingParameters(mass: 1, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity)
+        return UIViewPropertyAnimator(duration: 0, timingParameters: timing)
     }
 
     // MARK: - Animators
@@ -1168,14 +1199,17 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
     private func prepareCardsForTransition() {
         for tab in tabs {
-            if tab.id == activeID, !tab.isBlank, let fresh = tab.now() {
-                tab.keep(fresh)
+            if tab.id == activeID, !tab.isBlank {
+                _ = tab.now()
             }
-            cardViews[tab.id]?.configure(
-                tab: tab,
-                live: tab.id == activeID,
-                hidden: locked && tab.isPrivate
-            )
+            if let card = cardViews[tab.id] {
+                card.transform = .identity
+                card.configure(
+                    tab: tab,
+                    live: tab.id == activeID,
+                    hidden: locked && tab.isPrivate
+                )
+            }
         }
     }
 
@@ -1225,6 +1259,16 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         }
     }
 
+    private func listFlickRect(from activeFrame: CGRect, velocity: CGPoint) -> CGRect {
+        let endW = (activeFrame.width * 0.65).rounded()
+        let endH = (activeFrame.height * 0.65).rounded()
+        let driftX = max(-80, min(80, velocity.x * 0.10))
+        let liftY = min(160, max(36, -velocity.y * 0.12))
+        let endX = activeFrame.midX + driftX - endW * 0.5
+        let endY = activeFrame.minY - liftY
+        return CGRect(x: endX, y: endY, width: endW, height: endH)
+    }
+
     private func animateToSwitcher(initialVelocity: CGPoint, notifySwiftUI: Bool) {
         transitionToken += 1
         let token = transitionToken
@@ -1238,7 +1282,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
         if notifySwiftUI {
             showingTabs = true
-            onShowingTabsChange?(true)
+            onShowingTabsChange?(true, initialVelocity.y)
         }
 
         let centerIdx = activeIndex
@@ -1246,14 +1290,19 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
         if layout == .list {
             scrollView.isScrollEnabled = false
-            let stepW = (screenW * 0.86).rounded()
-            let stepH = (screenH * 0.86).rounded()
-            let stepRect = CGRect(x: (screenW - stepW) * 0.5, y: topRoom + 20, width: stepW, height: stepH)
-            let animator = UIViewPropertyAnimator(duration: 0.24, curve: .easeOut) {
+            let fallbackRect = CGRect(x: (screenW - screenW * 0.8) * 0.5, y: topInset + 24, width: screenW * 0.8, height: screenH * 0.8)
+            let activeFrame = tabs.indices.contains(centerIdx) ? (cardViews[tabs[centerIdx].id]?.frame ?? fallbackRect) : fallbackRect
+            let endRect = listFlickRect(from: activeFrame, velocity: initialVelocity)
+            let vNorm = CGVector(
+                dx: Self.springVelocity(initialVelocity.x, from: activeFrame.midX, to: endRect.midX, maxMag: 4.5),
+                dy: Self.springVelocity(initialVelocity.y, from: activeFrame.midY, to: endRect.midY, maxMag: 4.5)
+            )
+            let animator = Self.makeSpringAnimator(stiffness: 220, damping: 28, initialVelocity: vNorm)
+            animator.addAnimations {
                 for (idx, tab) in self.tabs.enumerated() {
                     guard let card = self.cardViews[tab.id] else { continue }
                     if idx == centerIdx {
-                        card.applyFrame(stepRect, cornerRadius: 32, nameAlpha: 0, shadowAlpha: 0)
+                        card.applyFrame(endRect, cornerRadius: 28, nameAlpha: 0, shadowAlpha: 0, animated: true)
                     }
                     card.alpha = 0
                 }
@@ -1276,6 +1325,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         configureScrollViewForLayout(centerIndex: centerIdx)
         let viewportLeft = scrollView.contentOffset.x + switcherLeftMargin
         let targetCorner: CGFloat = (layout == .grid) ? 18 : 22
+        let centerGridRect = gridSlot(index: centerIdx)
 
         for (idx, tab) in tabs.enumerated() {
             guard let card = cardViews[tab.id] else { continue }
@@ -1291,7 +1341,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                 if layout == .grid {
                     let rect = gridSlot(index: idx)
                     card.applyFrame(
-                        rect.insetBy(dx: 14, dy: 14),
+                        rect.insetBy(dx: 12, dy: 12),
                         cornerRadius: 18,
                         nameAlpha: 0,
                         shadowAlpha: 0
@@ -1313,14 +1363,16 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
             }
         }
 
-        let targetRect = (layout == .grid) ? gridSlot(index: centerIdx) : switcherSlot(index: centerIdx, centerFloat: centerFloat, viewportLeft: viewportLeft).rect
+        let targetRect = (layout == .grid) ? centerGridRect : switcherSlot(index: centerIdx, centerFloat: centerFloat, viewportLeft: viewportLeft).rect
         let activeFrame = tabs.indices.contains(centerIdx) ? (cardViews[tabs[centerIdx].id]?.frame ?? targetRect) : targetRect
+        let gridMaxMag: CGFloat = (layout == .grid) ? 2.5 : 4.0
+        let grabAnchorY = max(100, screenH - bottomInset - 32)
+        let vw = (screenW / grabAnchorY) * min(0, initialVelocity.y)
         let vNorm = CGVector(
-            dx: Self.springVelocity(initialVelocity.x, from: activeFrame.midX, to: targetRect.midX),
-            dy: Self.springVelocity(initialVelocity.y, from: activeFrame.minY, to: targetRect.minY)
+            dx: Self.springVelocity(initialVelocity.x, from: activeFrame.midX, to: targetRect.midX, maxMag: gridMaxMag),
+            dy: Self.springVelocity(vw, from: activeFrame.width, to: targetRect.width, maxMag: gridMaxMag)
         )
-        let timing = UISpringTimingParameters(mass: 1, stiffness: 320, damping: 36, initialVelocity: vNorm)
-        let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+        let animator = Self.makeSpringAnimator(stiffness: 250, damping: 29, initialVelocity: vNorm)
         animator.addAnimations {
             if self.layout == .grid {
                 for (idx, tab) in self.tabs.enumerated() {
@@ -1332,7 +1384,8 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                         rect,
                         cornerRadius: targetCorner,
                         nameAlpha: 1,
-                        shadowAlpha: tab.id == self.activeID ? 0.16 : 0.07
+                        shadowAlpha: tab.id == self.activeID ? 0.16 : 0.07,
+                        animated: true
                     )
                 }
             } else {
@@ -1345,7 +1398,8 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                         slot.rect,
                         cornerRadius: targetCorner,
                         nameAlpha: slot.nameAlpha,
-                        shadowAlpha: 0.18
+                        shadowAlpha: 0.18,
+                        animated: true
                     )
                 }
             }
@@ -1371,7 +1425,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         } else if d > -1 {
             offsetX = d * cardW * 0.18
         } else {
-            offsetX = -cardW * 0.18 + (d + 1) * cardW * 0.05
+            offsetX = -cardW * 0.18 - cardW * 0.06 * (1 - exp((d + 1) * 0.8))
         }
         let scale: CGFloat = d >= 0 ? 1.0 : max(0.86, 1.0 + d * 0.045)
         let w = cardW * scale
@@ -1443,7 +1497,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                         nameAlpha: slot.nameAlpha * settleT,
                         shadowAlpha: 0.18
                     )
-                } else {
+                } else if !slot.hidden {
                     card.alpha = slot.cardAlpha
                     card.applyFrame(
                         slot.rect,
@@ -1484,9 +1538,18 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
             }
         }
         if animated {
-            let animator = UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.84) {
+            activeAnimator?.stopAnimation(true)
+            let animator = UIAccessibility.isReduceMotionEnabled
+                ? UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+                : UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.84)
+            animator.addAnimations {
                 self.updateSwitcherDeckPositions()
             }
+            animator.addCompletion { [weak self] _ in
+                guard let self, self.activeAnimator === animator else { return }
+                self.activeAnimator = nil
+            }
+            activeAnimator = animator
             animator.startAnimation()
         } else {
             updateSwitcherDeckPositions()
@@ -1513,7 +1576,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
 
         if notifySwiftUI || showingTabs {
             showingTabs = false
-            onShowingTabsChange?(false)
+            onShowingTabsChange?(false, 0)
         }
 
         for tab in tabs {
@@ -1526,14 +1589,28 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                 let converted = convert(rawFrame, from: scrollView)
                 addSubview(card)
                 card.frame = converted
+                card.layoutIfNeeded()
             } else if wasAnimating, let pres = card.layer.presentation()?.frame {
                 card.frame = pres
+                card.layoutIfNeeded()
             }
         }
         scrollView.contentInset = .zero
 
         let targetTab = (!isNewTab && tabs.indices.contains(targetIndex)) ? tabs[targetIndex] : nil
         let fromSwitcher = notifySwiftUI
+        if isNewTab && ghostNewTabCard.isHidden {
+            ghostNewTabCard.isHidden = false
+            ghostNewTabCard.alpha = 1
+            ghostNewTabCard.configureNewTabGhost()
+            let lastCardX = tabs.indices.contains(max(0, tabs.count - 1)) ? (cardViews[tabs[max(0, tabs.count - 1)].id]?.frame.maxX ?? screenW) : screenW
+            ghostNewTabCard.applyFrame(
+                CGRect(x: lastCardX + cardGap, y: 0, width: screenW, height: screenH),
+                cornerRadius: 40,
+                nameAlpha: 0,
+                shadowAlpha: 0.14
+            )
+        }
         let startFrame: CGRect = {
             if isNewTab {
                 return ghostNewTabCard.isHidden ? CGRect(x: screenW, y: 0, width: screenW, height: screenH) : ghostNewTabCard.frame
@@ -1557,8 +1634,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                 dy: dyNorm
             )
         }
-        let timing = UISpringTimingParameters(mass: 1, stiffness: 320, damping: 36, initialVelocity: vNorm)
-        let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+        let animator = Self.makeSpringAnimator(stiffness: 280, damping: 33, initialVelocity: vNorm)
 
         targetTab?.wake()
         if let targetTab, targetTab.id != activeID {
@@ -1575,14 +1651,16 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                         CGRect(x: -gapW, y: 0, width: self.screenW, height: self.screenH),
                         cornerRadius: 40,
                         nameAlpha: 0,
-                        shadowAlpha: 0
+                        shadowAlpha: 0,
+                        animated: true
                     )
                 }
                 self.ghostNewTabCard.applyFrame(
                     CGRect(x: 0, y: 0, width: self.screenW, height: self.screenH),
                     cornerRadius: 40,
                     nameAlpha: 0,
-                    shadowAlpha: 0
+                    shadowAlpha: 0,
+                    animated: true
                 )
             } else if fromSwitcher {
                 for (idx, tab) in self.tabs.enumerated() {
@@ -1593,7 +1671,8 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                             CGRect(x: 0, y: 0, width: self.screenW, height: self.screenH),
                             cornerRadius: 40,
                             nameAlpha: 0,
-                            shadowAlpha: 0
+                            shadowAlpha: 0,
+                            animated: true
                         )
                     } else {
                         if self.layout == .grid {
@@ -1601,7 +1680,8 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                                 card.frame.insetBy(dx: 8, dy: 8),
                                 cornerRadius: 18,
                                 nameAlpha: 0,
-                                shadowAlpha: 0
+                                shadowAlpha: 0,
+                                animated: true
                             )
                         }
                         card.alpha = 0
@@ -1618,7 +1698,8 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                             CGRect(x: delta * gapW, y: 0, width: self.screenW, height: self.screenH),
                             cornerRadius: 40,
                             nameAlpha: 0,
-                            shadowAlpha: 0
+                            shadowAlpha: 0,
+                            animated: true
                         )
                     } else {
                         card.alpha = 0
@@ -1800,8 +1881,10 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                 let converted = convert(rawFrame, from: scrollView)
                 addSubview(card)
                 card.frame = converted
+                card.layoutIfNeeded()
             } else if let pres = card.layer.presentation()?.frame {
                 card.frame = pres
+                card.layoutIfNeeded()
             }
             pullStartRect = card.frame
             bringSubviewToFront(card)
@@ -1836,10 +1919,16 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
         if dy + Self.projectFast(vy) > 70 {
             animateToFullScreen(targetIndex: targetIdx, isNewTab: false, initialVelocity: CGPoint(x: 0, y: vy), notifySwiftUI: true)
         } else if layout == .list {
-            let timing = UISpringTimingParameters(mass: 1, stiffness: 320, damping: 32, initialVelocity: .zero)
-            let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+            let activeFrame = tabs.indices.contains(targetIdx) ? (cardViews[tabs[targetIdx].id]?.frame ?? .zero) : .zero
+            let endRect = listFlickRect(from: activeFrame, velocity: CGPoint(x: 0, y: vy))
+            let vNorm = CGVector(
+                dx: 0,
+                dy: Self.springVelocity(vy, from: activeFrame.midY, to: endRect.midY, maxMag: 4.5)
+            )
+            let animator = Self.makeSpringAnimator(stiffness: 220, damping: 28, initialVelocity: vNorm)
             animator.addAnimations {
                 if self.tabs.indices.contains(targetIdx), let card = self.cardViews[self.tabs[targetIdx].id] {
+                    card.applyFrame(endRect, cornerRadius: 28, nameAlpha: 0, shadowAlpha: 0, animated: true)
                     card.alpha = 0
                 }
             }
@@ -1854,6 +1943,7 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
             animator.startAnimation()
         } else {
             configureScrollViewForLayout(centerIndex: targetIdx)
+            var dyNorm: CGFloat = 0
             if tabs.indices.contains(targetIdx), let card = cardViews[tabs[targetIdx].id] {
                 card.layer.zPosition = (layout == .grid) ? 0 : CGFloat(targetIdx)
                 if card.superview === self {
@@ -1861,9 +1951,12 @@ final class SafariStageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDe
                     scrollView.addSubview(card)
                     card.frame = inScroll
                 }
+                let targetRect = (layout == .grid)
+                    ? gridSlot(index: targetIdx)
+                    : switcherSlot(index: targetIdx, centerFloat: CGFloat(targetIdx), viewportLeft: scrollView.contentOffset.x + switcherLeftMargin).rect
+                dyNorm = Self.springVelocity(vy, from: card.frame.midY, to: targetRect.midY)
             }
-            let timing = UISpringTimingParameters(mass: 1, stiffness: 360, damping: 34, initialVelocity: .zero)
-            let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+            let animator = Self.makeSpringAnimator(stiffness: 360, damping: 34, initialVelocity: CGVector(dx: 0, dy: dyNorm))
             animator.addAnimations {
                 self.updateSwitcherDeckPositions()
             }
@@ -1919,7 +2012,6 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
     private let titleLabel = UILabel()
     private let cardContainer = UIView()
     private let imageView = UIImageView()
-    private let bandView = UIView()
     private let centerSymbol = UIImageView()
     private let closeButton = UIButton(type: .system)
     private let closePill = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
@@ -1949,14 +2041,20 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
 
         cardContainer.backgroundColor = UIColor(Palette.ground)
         cardContainer.layer.cornerCurve = .continuous
+        cardContainer.layer.borderWidth = 0.5
         cardContainer.clipsToBounds = true
+        cardContainer.isAccessibilityElement = true
+        cardContainer.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: String(localized: "Close Tab")) { [weak self] _ in
+                self?.handleCloseTap()
+                return true
+            }
+        ]
         addSubview(cardContainer)
 
         imageView.contentMode = .scaleToFill
         imageView.clipsToBounds = true
         cardContainer.addSubview(imageView)
-
-        cardContainer.addSubview(bandView)
 
         centerSymbol.contentMode = .scaleAspectFit
         centerSymbol.tintColor = UIColor(Palette.muted)
@@ -1969,9 +2067,11 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
         closeButton.addSubview(closePill)
         let xConfig = UIImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
         closeIcon.image = UIImage(systemName: "xmark", withConfiguration: xConfig)
-        closeIcon.tintColor = UIColor(Palette.ink).withAlphaComponent(0.75)
+        closeIcon.tintColor = UIColor(Palette.ink)
+        closeIcon.alpha = 0.75
         closeIcon.contentMode = .center
         closePill.contentView.addSubview(closeIcon)
+        closeButton.accessibilityLabel = String(localized: "Close Tab")
         closeButton.addTarget(self, action: #selector(handleCloseTap), for: .touchUpInside)
         closeButton.isHidden = true
         addSubview(closeButton)
@@ -1994,37 +2094,40 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
     func updateLive(_ live: Bool) {
         titleLabel.font = .systemFont(ofSize: 12.5, weight: live ? .semibold : .regular)
         titleLabel.textColor = live ? UIColor(Palette.ink) : UIColor(Palette.muted)
+        cardContainer.accessibilityTraits = live ? [.button, .selected] : .button
     }
 
     func configure(tab: Tab, live: Bool, hidden: Bool) {
         updateLive(live)
-        titleLabel.text = hidden ? String(localized: "Private tab") : tab.label
-        iconView.image = hidden ? UIImage(systemName: "eyeglasses") : tab.icon
-        iconView.isHidden = (iconView.image == nil)
+        let nextTitle = hidden ? String(localized: "Private tab") : tab.label
+        if titleLabel.text != nextTitle { titleLabel.text = nextTitle }
+        cardContainer.accessibilityLabel = nextTitle
+        accessibilityElements = (style == .grid) ? [cardContainer, closeButton] : [cardContainer]
+        let nextIcon = hidden ? UIImage(systemName: "eyeglasses") : tab.icon
+        if iconView.image !== nextIcon { iconView.image = nextIcon }
+        iconView.isHidden = (nextIcon == nil)
 
         if hidden {
-            imageView.image = nil
-            bandView.isHidden = true
+            if imageView.image != nil { imageView.image = nil }
             cardContainer.backgroundColor = UIColor(Palette.wash)
             centerSymbol.image = UIImage(systemName: "lock.fill")
             centerSymbol.isHidden = false
         } else if tab.isBlank {
-            imageView.image = nil
-            bandView.isHidden = true
+            if imageView.image != nil { imageView.image = nil }
             cardContainer.backgroundColor = UIColor(Palette.wash)
             centerSymbol.image = UIImage(systemName: "plus")
             centerSymbol.isHidden = false
         } else if let snap = tab.snapshot {
-            imageView.image = snap
+            if imageView.image !== snap {
+                imageView.image = snap
+                setNeedsLayout()
+            }
             cardContainer.backgroundColor = UIColor(Palette.ground)
-            bandView.backgroundColor = tab.behindClock ?? .clear
-            bandView.isHidden = tab.behindClock == nil
             centerSymbol.isHidden = true
         } else {
-            imageView.image = nil
-            bandView.isHidden = true
+            if imageView.image != nil { imageView.image = nil }
             cardContainer.backgroundColor = UIColor(Palette.wash)
-            centerSymbol.image = tab.icon
+            if centerSymbol.image !== tab.icon { centerSymbol.image = tab.icon }
             centerSymbol.isHidden = (tab.icon == nil)
         }
     }
@@ -2033,10 +2136,10 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
         titleLabel.text = String(localized: "New tab")
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = UIColor(Palette.ink)
+        cardContainer.accessibilityLabel = titleLabel.text
         iconView.image = UIImage(systemName: "plus")
         iconView.isHidden = false
         imageView.image = nil
-        bandView.isHidden = true
         cardContainer.backgroundColor = UIColor(Palette.wash)
         centerSymbol.image = UIImage(systemName: "plus")
         centerSymbol.isHidden = false
@@ -2046,32 +2149,18 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
     private var lastAppliedCorner: CGFloat = -1
     private var lastAppliedStyle: StageLayout = .deck
 
-    func applyFrame(
-        _ rect: CGRect,
-        cornerRadius: CGFloat,
-        nameAlpha: CGFloat,
-        shadowAlpha: CGFloat
-    ) {
-        let sizeChanged = abs(lastAppliedSize.width - rect.width) > 0.25 || abs(lastAppliedSize.height - rect.height) > 0.25
-        let cornerChanged = abs(lastAppliedCorner - cornerRadius) > 0.1
-        let styleChanged = lastAppliedStyle != style
-        frame = rect
-        titleRow.alpha = nameAlpha
-        closeButton.isHidden = (style != .grid)
-        closeButton.isUserInteractionEnabled = interactive
-        closeButton.alpha = nameAlpha
-        layer.shadowOpacity = Float(shadowAlpha)
-        guard sizeChanged || cornerChanged || styleChanged else { return }
-        lastAppliedSize = rect.size
-        lastAppliedCorner = cornerRadius
-        lastAppliedStyle = style
-        let disableImplicit = (UIView.inheritedAnimationDuration == 0)
-        if disableImplicit {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            cardContainer.layer.borderColor = UIColor(Palette.faint.opacity(0.3)).resolvedColor(with: traitCollection).cgColor
         }
-        cardContainer.frame = bounds
-        cardContainer.layer.cornerRadius = cornerRadius
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let rect = bounds
+        cardContainer.frame = rect
+        cardContainer.layer.borderColor = UIColor(Palette.faint.opacity(0.3)).resolvedColor(with: traitCollection).cgColor
         if style == .grid {
             titleRow.frame = CGRect(x: 4, y: rect.height + 7, width: max(0, rect.width - 8), height: 19)
             closeButton.frame = CGRect(x: rect.width - 44, y: 0, width: 44, height: 44)
@@ -2094,7 +2183,40 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
             imageView.frame = cardContainer.bounds
         }
         centerSymbol.frame = CGRect(x: (rect.width - 28) / 2, y: (rect.height - 28) / 2, width: 28, height: 28)
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath
+    }
+
+    func applyFrame(
+        _ rect: CGRect,
+        cornerRadius: CGFloat,
+        nameAlpha: CGFloat,
+        shadowAlpha: CGFloat,
+        animated: Bool = false
+    ) {
+        let sizeChanged = abs(cardContainer.frame.width - rect.width) > 0.25
+            || abs(cardContainer.frame.height - rect.height) > 0.25
+            || abs(lastAppliedSize.width - rect.width) > 0.25
+            || abs(lastAppliedSize.height - rect.height) > 0.25
+        let cornerChanged = abs(lastAppliedCorner - cornerRadius) > 0.1
+        let styleChanged = lastAppliedStyle != style
+        frame = rect
+        titleRow.alpha = nameAlpha
+        closeButton.isHidden = (style != .grid)
+        closeButton.isUserInteractionEnabled = interactive
+        closeButton.alpha = nameAlpha
+        layer.shadowOpacity = Float(shadowAlpha)
+        guard sizeChanged || cornerChanged || styleChanged else { return }
+        lastAppliedSize = rect.size
+        lastAppliedCorner = cornerRadius
+        lastAppliedStyle = style
+        let disableImplicit = !animated
+        if disableImplicit {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+        }
+        cardContainer.layer.cornerRadius = cornerRadius
+        setNeedsLayout()
+        layoutIfNeeded()
+        layer.shadowPath = disableImplicit ? UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath : nil
         if disableImplicit {
             CATransaction.commit()
         }
@@ -2107,7 +2229,21 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleCloseTap() {
         guard interactive else { return }
-        onClose?()
+        interactive = false
+        closeButton.isUserInteractionEnabled = false
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        if reduceMotion {
+            onClose?()
+            return
+        }
+        let anim = UIViewPropertyAnimator(duration: 0.16, curve: .easeOut) {
+            self.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
+            self.alpha = 0
+        }
+        anim.addCompletion { [weak self] _ in
+            self?.onClose?()
+        }
+        anim.startAnimation()
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -2121,6 +2257,7 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleClosePan(_ recognizer: UIPanGestureRecognizer) {
         guard interactive else { return }
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
         if style == .grid {
             let x = recognizer.translation(in: self).x
             let vx = recognizer.velocity(in: self).x
@@ -2137,13 +2274,21 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
                     Feel.tick()
                 }
                 transform = CGAffineTransform(translationX: clamped, y: 0)
+                alpha = max(0.25, 1 + min(0, clamped) / 260)
             case .ended, .cancelled, .failed:
-                if x + vx * 0.15 < -reach {
-                    let targetX: CGFloat = -420
-                    let timing = UISpringTimingParameters(dampingRatio: 0.9, initialVelocity: .zero)
-                    let anim = UIViewPropertyAnimator(duration: 0.28, timingParameters: timing)
+                if x + Motion.project(vx) * 0.35 < -reach {
+                    interactive = false
+                    closeButton.isUserInteractionEnabled = false
+                    let targetX = -max(420, (superview?.bounds.width ?? 420) + frame.maxX)
+                    let dist = targetX - swipeOffset
+                    let vNorm = abs(dist) > 1 ? max(-6, min(6, vx / dist)) : 0
+                    let anim = reduceMotion
+                        ? UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+                        : UIViewPropertyAnimator(duration: 0, timingParameters: UISpringTimingParameters(mass: 1, stiffness: 320, damping: 32, initialVelocity: CGVector(dx: vNorm, dy: 0)))
                     anim.addAnimations {
-                        self.transform = CGAffineTransform(translationX: targetX, y: 0)
+                        if !reduceMotion {
+                            self.transform = CGAffineTransform(translationX: targetX, y: 0)
+                        }
                         self.alpha = 0
                     }
                     anim.addCompletion { [weak self] _ in
@@ -2152,10 +2297,12 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
                     anim.startAnimation()
                 } else {
                     let vNorm = abs(swipeOffset) > 1 ? max(-0.4, min(4.0, -vx / swipeOffset)) : 0
-                    let timing = UISpringTimingParameters(dampingRatio: 1.0, initialVelocity: CGVector(dx: vNorm, dy: 0))
-                    let anim = UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
+                    let anim = reduceMotion
+                        ? UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+                        : UIViewPropertyAnimator(duration: 0, timingParameters: UISpringTimingParameters(mass: 1, stiffness: 360, damping: 34, initialVelocity: CGVector(dx: vNorm, dy: 0)))
                     anim.addAnimations {
                         self.transform = .identity
+                        self.alpha = 1
                     }
                     anim.startAnimation()
                     swipeOffset = 0
@@ -2186,13 +2333,17 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
         case .ended, .cancelled, .failed:
             let landing = y + Motion.project(vy) * 0.35
             if landing < -h * 0.25 {
+                interactive = false
                 let targetY = -h * 1.4
                 let dist = targetY - swipeOffset
                 let vNorm = abs(dist) > 1 ? max(-6, min(6, vy / dist)) : 0
-                let timing = UISpringTimingParameters(dampingRatio: 0.9, initialVelocity: CGVector(dx: 0, dy: vNorm))
-                let anim = UIViewPropertyAnimator(duration: 0.3, timingParameters: timing)
+                let anim = reduceMotion
+                    ? UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+                    : UIViewPropertyAnimator(duration: 0, timingParameters: UISpringTimingParameters(mass: 1, stiffness: 320, damping: 32, initialVelocity: CGVector(dx: 0, dy: vNorm)))
                 anim.addAnimations {
-                    self.transform = CGAffineTransform(translationX: 0, y: targetY)
+                    if !reduceMotion {
+                        self.transform = CGAffineTransform(translationX: 0, y: targetY)
+                    }
                     self.alpha = 0
                 }
                 anim.addCompletion { [weak self] _ in
@@ -2201,8 +2352,9 @@ private final class SafariCardView: UIView, UIGestureRecognizerDelegate {
                 anim.startAnimation()
             } else {
                 let vNorm = abs(swipeOffset) > 1 ? max(-0.4, min(4.0, -vy / swipeOffset)) : 0
-                let timing = UISpringTimingParameters(dampingRatio: 1.0, initialVelocity: CGVector(dx: 0, dy: vNorm))
-                let anim = UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
+                let anim = reduceMotion
+                    ? UIViewPropertyAnimator(duration: 0.14, curve: .easeOut)
+                    : UIViewPropertyAnimator(duration: 0, timingParameters: UISpringTimingParameters(mass: 1, stiffness: 360, damping: 34, initialVelocity: CGVector(dx: 0, dy: vNorm)))
                 anim.addAnimations {
                     self.transform = .identity
                     self.alpha = 1
